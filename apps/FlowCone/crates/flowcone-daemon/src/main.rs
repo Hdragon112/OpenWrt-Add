@@ -1,68 +1,80 @@
+#[cfg(not(target_pointer_width = "64"))]
+compile_error!(
+    "FlowCone requires a 64-bit architecture (e.g. x86_64, aarch64, riscv64) for lock-free 64-bit atomic bitmaps shared with eBPF."
+);
+
+#[cfg(test)]
+mod attachment_recovery_tests;
 mod btf;
 mod config;
+mod data_plane;
 mod firewall;
+mod gc;
 mod netlink;
+#[cfg(test)]
+mod polling_fallback_tests;
+mod quiescence;
 mod session;
 
-use aya::maps::{Array, HashMap, MapData, ProgramArray, Queue};
-use aya::programs::links::LinkOrder;
-use aya::programs::tc::{
-    SchedClassifier, SchedClassifierLinkId, TcAttachOptions, TcAttachType, qdisc_add_clsact,
+use aya::maps::{Array, HashMap, MapData, RingBuf};
+use aya::{Ebpf, EbpfError, EbpfLoader, VerifierLogLevel};
+use config::CliAction;
+use data_plane::{AttachmentError, DataPlane};
+use firewall::FirewallManager;
+use flowcone_common::{
+    ARENA_READ_CAS, ARENA_READ_STANDARD_ACQUIRE, ARENA_READ_X86_TSO, EndpointKey4, EndpointKey6,
+    FragArena4, FragArena6, FragKey4, FragKey6, GlobalConfig, PortArena4, PortArena6,
 };
-use aya::{EbpfLoader, VerifierLogLevel};
-use flowcone_common::GlobalConfig;
-use session::SessionManager;
+use session::{LocalUdpScanner, SessionManager, SessionMaps};
+use std::io::BufRead;
 use std::net::{Ipv4Addr, Ipv6Addr};
 use std::os::fd::{AsFd, OwnedFd};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Condvar, Mutex};
-use std::thread;
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
-/// Safety net for link loss the ifindex cannot reveal (index reuse, ...).
+use rustix::event::{PollFd, PollFlags, poll};
+use rustix::time::Timespec;
+
+const SIGINT: i32 = 2;
+const SIGTERM: i32 = 15;
+const SIGHUP: i32 = 1;
+
+/// Interval for periodic TCX tail verification.
 const REATTACH_INTERVAL: Duration = Duration::from_secs(30);
 
-static EBPF_BYTES: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/flowcone-ebpf.bin"));
+const RESERVE_SCAN_INTERVAL: Duration = Duration::from_secs(5);
+
+const IDLE_RESERVE_SCAN_INTERVAL: Duration = Duration::from_secs(60);
+
+const LIVENESS_REFRESH_INTERVAL: Duration = Duration::from_secs(5);
+
+/// Coalesces periodic 5s maintenance timers within a single wakeup window.
+const PERIODIC_COALESCE_SLACK: Duration = Duration::from_millis(500);
+
+/// Backoff before retrying transient firewall/attach failures.
+const RETRY_INTERVAL: Duration = Duration::from_secs(2);
+
+macro_rules! take_map {
+    ($bpf:expr, $name:literal, $ty:ty) => {
+        <$ty>::try_from(
+            $bpf.take_map($name)
+                .ok_or(concat!("map ", $name, " not found"))?,
+        )?
+    };
+}
+
+static EBPF_BYTES: &[u8] =
+    aya::include_bytes_aligned!(concat!(env!("OUT_DIR"), "/flowcone-ebpf.bin"));
 static RUNNING: AtomicBool = AtomicBool::new(true);
 static RESYNC_REQUESTED: AtomicBool = AtomicBool::new(false);
-struct ShutdownNotifier {
-    running: Mutex<bool>,
-    condvar: Condvar,
-}
 
-impl ShutdownNotifier {
-    fn new() -> Self {
-        Self {
-            running: Mutex::new(true),
-            condvar: Condvar::new(),
-        }
-    }
-
-    fn wait_timeout(&self, timeout: Duration) -> bool {
-        let guard = self.running.lock().unwrap();
-        if !*guard {
-            return false;
-        }
-        let (guard, _) = self.condvar.wait_timeout(guard, timeout).unwrap();
-        *guard
-    }
-
-    fn notify_shutdown(&self) {
-        let mut guard = self.running.lock().unwrap();
-        *guard = false;
-        self.condvar.notify_all();
-    }
-}
-
-/// Install the signal handlers. They own their pipe ends, so a handler only
-/// touches an atomic and write(2); both are async-signal-safe.
 fn setup_signals(sig_write: OwnedFd, wake_write: OwnedFd) {
     let sig_write = Arc::new(sig_write);
     let wake_write = Arc::new(wake_write);
 
-    // SIGINT = 2, SIGTERM = 15
-    for sig in [2, 15] {
+    for sig in [SIGINT, SIGTERM] {
         let sig_write = Arc::clone(&sig_write);
         let wake_write = Arc::clone(&wake_write);
         let handler = move || {
@@ -73,12 +85,12 @@ fn setup_signals(sig_write: OwnedFd, wake_write: OwnedFd) {
         let _ = unsafe { signal_hook_registry::register(sig, handler) };
     }
 
-    // SIGHUP = 1: resync state/rules without dropping the mappings.
+    // SIGHUP: resync state/rules without dropping mappings.
     let handler = move || {
         RESYNC_REQUESTED.store(true, Ordering::Relaxed);
         let _ = rustix::io::write(&*wake_write, &[1u8]);
     };
-    let _ = unsafe { signal_hook_registry::register(1, handler) };
+    let _ = unsafe { signal_hook_registry::register(SIGHUP, handler) };
 }
 
 fn get_monotonic_coarse_ns() -> u64 {
@@ -86,354 +98,8 @@ fn get_monotonic_coarse_ns() -> u64 {
     (ts.tv_sec as u64) * 1_000_000_000 + (ts.tv_nsec as u64)
 }
 
-fn load_classifier(bpf: &mut aya::Ebpf, prog_name: &str) -> Result<(), Box<dyn std::error::Error>> {
-    let prog: &mut SchedClassifier = bpf
-        .program_mut(prog_name)
-        .ok_or_else(|| format!("program {} not found", prog_name))?
-        .try_into()?;
-    prog.load()?;
-    Ok(())
-}
-
-fn attach_classifier(
-    bpf: &mut aya::Ebpf,
-    prog_name: &str,
-    iface: &str,
-    attach_type: TcAttachType,
-    previous: &mut Option<SchedClassifierLinkId>,
-    force_new: bool,
-    log_success: bool,
-) -> Result<(), Box<dyn std::error::Error>> {
-    let prog: &mut SchedClassifier = bpf
-        .program_mut(prog_name)
-        .ok_or_else(|| format!("program {} not found", prog_name))?
-        .try_into()?;
-
-    let type_name = match attach_type {
-        TcAttachType::Ingress => "ingress",
-        TcAttachType::Egress => "egress",
-        _ => "custom",
-    };
-
-    // bpf_link_update() is a no-op for a live link and fails with -ENOLINK once
-    // the net_device is gone, so the old link is taken either way and only
-    // updated while force_new is off (then the interface instance did not change).
-    let old_link = previous
-        .take()
-        .and_then(|link_id| prog.take_link(link_id).ok());
-    if let Some(link) = old_link
-        && !force_new
-        && let Ok(new_id) = prog.attach_to_link(link)
-    {
-        *previous = Some(new_id);
-        return Ok(());
-    }
-
-    let link_id = match prog.attach_with_options(
-        iface,
-        attach_type,
-        TcAttachOptions::TcxOrder(LinkOrder::last()),
-    ) {
-        Ok(id) => {
-            if log_success {
-                println!("flowcone: {} attached via TCX (last)", type_name);
-            }
-            id
-        }
-        Err(e) => {
-            eprintln!("flowcone: TCX {} fallback to netlink: {:?}", type_name, e);
-            prog.attach(iface, attach_type)?
-        }
-    };
-
-    *previous = Some(link_id);
-    Ok(())
-}
-
-fn loaded_program_id(bpf: &aya::Ebpf, prog_name: &str) -> Result<u32, Box<dyn std::error::Error>> {
-    let prog: &SchedClassifier = bpf
-        .program(prog_name)
-        .ok_or_else(|| format!("program {} not found", prog_name))?
-        .try_into()?;
-    Ok(prog.info()?.id())
-}
-
-fn attach_new_classifier(
-    bpf: &mut aya::Ebpf,
-    prog_name: &str,
-    iface: &str,
-    attach_type: TcAttachType,
-) -> Result<SchedClassifierLinkId, Box<dyn std::error::Error>> {
-    let prog: &mut SchedClassifier = bpf
-        .program_mut(prog_name)
-        .ok_or_else(|| format!("program {} not found", prog_name))?
-        .try_into()?;
-    let id = match prog.attach_with_options(
-        iface,
-        attach_type,
-        TcAttachOptions::TcxOrder(LinkOrder::last()),
-    ) {
-        Ok(id) => id,
-        Err(e) => {
-            eprintln!("flowcone: TCX dispatcher attach fallback: {:?}", e);
-            prog.attach(iface, attach_type)?
-        }
-    };
-    Ok(id)
-}
-
-fn detach_classifier(bpf: &mut aya::Ebpf, prog_name: &str, id: SchedClassifierLinkId) {
-    if let Some(prog) = bpf.program_mut(prog_name)
-        && let Ok(prog) = TryInto::<&mut SchedClassifier>::try_into(prog)
-    {
-        let _ = prog.take_link(id);
-    }
-}
-
-fn tcx_is_tail(
-    iface: &str,
-    attach_type: TcAttachType,
-    prog_id: u32,
-) -> Result<bool, Box<dyn std::error::Error>> {
-    let (_, programs) = SchedClassifier::query_tcx(iface, attach_type)?;
-    Ok(programs.last().map(|p| p.id() == prog_id).unwrap_or(false))
-}
-
-/// Loaded eBPF object plus the currently attached link ids.
-///
-/// The attached links are tiny A/B tail-call dispatchers. The real ingress/
-/// egress implementation is loaded once and referenced by two ProgramArray
-/// maps; both dispatchers call the same idempotent program, so a tail move can
-/// attach B, switch, and remove A without a WAN gap or double NAT.
-struct DataPlane {
-    bpf: aya::Ebpf,
-    iface: String,
-    ingress: Option<SchedClassifierLinkId>,
-    egress: Option<SchedClassifierLinkId>,
-    ingress_ids: [u32; 2],
-    egress_ids: [u32; 2],
-    active: usize,
-    tail_guard: bool,
-    _ingress_target: ProgramArray<MapData>,
-    _egress_target: ProgramArray<MapData>,
-    _frag_target: ProgramArray<MapData>,
-    _icmp_target: ProgramArray<MapData>,
-    _icmp6_target: ProgramArray<MapData>,
-}
-
-fn load_target_map(
-    bpf: &mut aya::Ebpf,
-    map_name: &str,
-    prog_name: &str,
-) -> Result<ProgramArray<MapData>, Box<dyn std::error::Error>> {
-    let mut map = ProgramArray::try_from(
-        bpf.take_map(map_name)
-            .ok_or_else(|| format!("map {map_name} not found"))?,
-    )?;
-    let prog: &SchedClassifier = bpf
-        .program(prog_name)
-        .ok_or_else(|| format!("program {prog_name} not found"))?
-        .try_into()?;
-    let fd = prog
-        .fd()
-        .map_err(|e| -> Box<dyn std::error::Error> { format!("{prog_name} fd: {e}").into() })?;
-    map.set(0, fd, 0)
-        .map_err(|e| -> Box<dyn std::error::Error> {
-            format!("{prog_name} map set: {e}").into()
-        })?;
-    Ok(map)
-}
-
-impl DataPlane {
-    fn disp_names(&self) -> (&'static str, &'static str) {
-        if self.active == 0 {
-            ("flowcone_tcx_ingress_a", "flowcone_tcx_egress_a")
-        } else {
-            ("flowcone_tcx_ingress_b", "flowcone_tcx_egress_b")
-        }
-    }
-
-    fn start(bpf: aya::Ebpf, iface: &str) -> Result<Self, Box<dyn std::error::Error>> {
-        let mut bpf = bpf;
-        // Load the real programs once; they are tail-call targets, not links.
-        load_classifier(&mut bpf, "flowcone_tcx_ingress").map_err(
-            |e| -> Box<dyn std::error::Error> {
-                format!("load target flowcone_tcx_ingress: {e}").into()
-            },
-        )?;
-        load_classifier(&mut bpf, "flowcone_tcx_egress").map_err(
-            |e| -> Box<dyn std::error::Error> {
-                format!("load target flowcone_tcx_egress: {e}").into()
-            },
-        )?;
-        load_classifier(&mut bpf, "flowcone_frag_target").map_err(
-            |e| -> Box<dyn std::error::Error> {
-                format!("load target flowcone_frag_target: {e}").into()
-            },
-        )?;
-        load_classifier(&mut bpf, "flowcone_icmp_target").map_err(
-            |e| -> Box<dyn std::error::Error> {
-                format!("load target flowcone_icmp_target: {e}").into()
-            },
-        )?;
-        load_classifier(&mut bpf, "flowcone_icmp6_target").map_err(
-            |e| -> Box<dyn std::error::Error> {
-                format!("load target flowcone_icmp6_target: {e}").into()
-            },
-        )?;
-
-        for name in [
-            "flowcone_tcx_ingress_a",
-            "flowcone_tcx_ingress_b",
-            "flowcone_tcx_egress_a",
-            "flowcone_tcx_egress_b",
-        ] {
-            load_classifier(&mut bpf, name).map_err(|e| -> Box<dyn std::error::Error> {
-                format!("load dispatcher {name}: {e}").into()
-            })?;
-        }
-        let ingress_target = load_target_map(&mut bpf, "INGRESS_TARGET", "flowcone_tcx_ingress")?;
-        let egress_target = load_target_map(&mut bpf, "EGRESS_TARGET", "flowcone_tcx_egress")?;
-        let frag_target = load_target_map(&mut bpf, "FRAG_TARGET", "flowcone_frag_target")?;
-        let icmp_target = load_target_map(&mut bpf, "ICMP_TARGET", "flowcone_icmp_target")?;
-        let icmp6_target = load_target_map(&mut bpf, "ICMP6_TARGET", "flowcone_icmp6_target")?;
-        let mut data_plane = Self {
-            bpf,
-            iface: iface.to_string(),
-            ingress: None,
-            egress: None,
-            ingress_ids: [0; 2],
-            egress_ids: [0; 2],
-            active: 0,
-            tail_guard: false,
-            _ingress_target: ingress_target,
-            _egress_target: egress_target,
-            _frag_target: frag_target,
-            _icmp_target: icmp_target,
-            _icmp6_target: icmp6_target,
-        };
-        data_plane.ingress_ids[0] = loaded_program_id(&data_plane.bpf, "flowcone_tcx_ingress_a")?;
-        data_plane.ingress_ids[1] = loaded_program_id(&data_plane.bpf, "flowcone_tcx_ingress_b")?;
-        data_plane.egress_ids[0] = loaded_program_id(&data_plane.bpf, "flowcone_tcx_egress_a")?;
-        data_plane.egress_ids[1] = loaded_program_id(&data_plane.bpf, "flowcone_tcx_egress_b")?;
-        data_plane.attach(true, true)?;
-        data_plane.tail_guard = true;
-        Ok(data_plane)
-    }
-
-    /// (Re-)attach the active dispatcher pair without loading them again.
-    fn attach(
-        &mut self,
-        force_new: bool,
-        log_success: bool,
-    ) -> Result<(), Box<dyn std::error::Error>> {
-        let iface = self.iface.clone();
-        let _ = qdisc_add_clsact(&iface);
-        let (in_name, out_name) = self.disp_names();
-        attach_classifier(
-            &mut self.bpf,
-            in_name,
-            &iface,
-            TcAttachType::Ingress,
-            &mut self.ingress,
-            force_new,
-            log_success,
-        )?;
-        attach_classifier(
-            &mut self.bpf,
-            out_name,
-            &iface,
-            TcAttachType::Egress,
-            &mut self.egress,
-            force_new,
-            log_success,
-        )?;
-        Ok(())
-    }
-
-    /// Attach the inactive dispatcher pair at the tail, then remove the old
-    /// pair. Both dispatchers tail-call the same idempotent target, so the
-    /// overlap is safe and there is no WAN gap.
-    fn rotate(&mut self, verbose: bool) -> Result<(), Box<dyn std::error::Error>> {
-        let new = 1 - self.active;
-        let (new_in_name, new_out_name) = if new == 0 {
-            ("flowcone_tcx_ingress_a", "flowcone_tcx_egress_a")
-        } else {
-            ("flowcone_tcx_ingress_b", "flowcone_tcx_egress_b")
-        };
-        let (old_in_name, old_out_name) = self.disp_names();
-        let iface = self.iface.clone();
-        let _ = qdisc_add_clsact(&iface);
-
-        let new_in =
-            attach_new_classifier(&mut self.bpf, new_in_name, &iface, TcAttachType::Ingress)?;
-        let new_out = match attach_new_classifier(
-            &mut self.bpf,
-            new_out_name,
-            &iface,
-            TcAttachType::Egress,
-        ) {
-            Ok(id) => id,
-            Err(e) => {
-                detach_classifier(&mut self.bpf, new_in_name, new_in);
-                return Err(e);
-            }
-        };
-
-        let old_in = self.ingress.replace(new_in);
-        let old_out = self.egress.replace(new_out);
-        self.active = new;
-        if let Some(id) = old_in {
-            detach_classifier(&mut self.bpf, old_in_name, id);
-        }
-        if let Some(id) = old_out {
-            detach_classifier(&mut self.bpf, old_out_name, id);
-        }
-        if verbose {
-            println!("flowcone: TCX dispatcher rotated A/B with zero WAN gap");
-        }
-        Ok(())
-    }
-
-    fn ensure_last(&mut self, verbose: bool) -> Result<bool, Box<dyn std::error::Error>> {
-        if !self.tail_guard {
-            return Ok(false);
-        }
-        let iface = self.iface.clone();
-        let in_id = self.ingress_ids[self.active];
-        let out_id = self.egress_ids[self.active];
-        let ingress_tail = match tcx_is_tail(&iface, TcAttachType::Ingress, in_id) {
-            Ok(v) => v,
-            Err(e) => {
-                if verbose {
-                    eprintln!("flowcone: TCX ingress order query failed: {:?}", e);
-                }
-                self.tail_guard = false;
-                return Ok(false);
-            }
-        };
-        let egress_tail = match tcx_is_tail(&iface, TcAttachType::Egress, out_id) {
-            Ok(v) => v,
-            Err(e) => {
-                if verbose {
-                    eprintln!("flowcone: TCX egress order query failed: {:?}", e);
-                }
-                self.tail_guard = false;
-                return Ok(false);
-            }
-        };
-        if ingress_tail && egress_tail {
-            return Ok(false);
-        }
-        if verbose {
-            println!(
-                "flowcone: TCX dispatcher no longer last (ingress_last={}, egress_last={}), rotating A/B",
-                ingress_tail, egress_tail
-            );
-        }
-        self.rotate(verbose)?;
-        Ok(true)
-    }
+fn get_monotonic_coarse_sec() -> u32 {
+    flowcone_common::monotonic_ns_to_sec(get_monotonic_coarse_ns())
 }
 
 pub fn resolve_effective_v6(enable_v6: bool, wan_ip6: [u8; 16], has_masq: bool) -> u32 {
@@ -446,9 +112,421 @@ pub fn resolve_effective_v6(enable_v6: bool, wan_ip6: [u8; 16], has_masq: bool) 
     }
 }
 
-/// What the data plane and the firewall were last configured with.
+fn shrink_disabled_family_maps<'a>(loader: &mut EbpfLoader<'a>, enable_v4: bool, enable_v6: bool) {
+    let ring_min = (rustix::param::page_size() as u32).max(4096);
+    if !enable_v4 {
+        for name in [
+            "OUTBOUND_BINDINGS_V4",
+            "PORT_ARENA_V4",
+            "FRAG_IN_V4",
+            "FRAG_OUT_V4",
+            "FRAG_ARENA_IN_V4",
+            "FRAG_ARENA_OUT_V4",
+            "FRAG_BITMAP_IN_V4",
+            "FRAG_BITMAP_OUT_V4",
+            "BITMAP_EVEN_V4",
+            "BITMAP_ODD_V4",
+        ] {
+            loader.map_max_entries(name, 1);
+        }
+        loader.map_max_entries("SESSION_EVENTS_V4", ring_min);
+    }
+    if !enable_v6 {
+        for name in [
+            "OUTBOUND_BINDINGS_V6",
+            "PORT_ARENA_V6",
+            "FRAG_IN_V6",
+            "FRAG_OUT_V6",
+            "FRAG_ARENA_IN_V6",
+            "FRAG_ARENA_OUT_V6",
+            "FRAG_BITMAP_IN_V6",
+            "FRAG_BITMAP_OUT_V6",
+            "BITMAP_EVEN_V6",
+            "BITMAP_ODD_V6",
+        ] {
+            loader.map_max_entries(name, 1);
+        }
+        loader.map_max_entries("SESSION_EVENTS_V6", ring_min);
+    }
+}
+
+fn kernel_supports_standard_acquire() -> bool {
+    static SUPPORTED: OnceLock<bool> = OnceLock::new();
+    *SUPPORTED.get_or_init(|| probe_standard_acquire().is_some())
+}
+
+fn probe_standard_acquire() -> Option<()> {
+    use aya_obj::generated::{
+        BPF_ADD, BPF_ALU64, BPF_ATOMIC, BPF_CALL, BPF_DW, BPF_EXIT, BPF_IMM, BPF_JEQ, BPF_JMP,
+        BPF_K, BPF_LD, BPF_LOAD_ACQ, BPF_MEM, BPF_MOV, BPF_PSEUDO_MAP_FD, BPF_ST, BPF_STX, BPF_W,
+        BPF_X, bpf_attr, bpf_cmd, bpf_func_id, bpf_insn, bpf_map_type, bpf_prog_info,
+        bpf_prog_type,
+    };
+    use std::mem;
+    use std::os::fd::{AsRawFd, FromRawFd};
+
+    fn instruction(code: u32, dst: u8, src: u8, off: i16, imm: i32) -> bpf_insn {
+        bpf_insn {
+            code: code as u8,
+            _bitfield_1: bpf_insn::new_bitfield_1(dst, src),
+            off,
+            imm,
+        }
+    }
+
+    let definition =
+        aya_obj::Map::new_from_params(bpf_map_type::BPF_MAP_TYPE_ARRAY as u32, 4, 8, 1, 0);
+    let map = MapData::create(definition, "acquire_probe", None).ok()?;
+    let instructions = [
+        instruction(
+            BPF_LD | BPF_DW | BPF_IMM,
+            1,
+            BPF_PSEUDO_MAP_FD as u8,
+            0,
+            map.fd().as_fd().as_raw_fd(),
+        ),
+        instruction(0, 0, 0, 0, 0),
+        instruction(BPF_ALU64 | BPF_MOV | BPF_X, 2, 10, 0, 0),
+        instruction(BPF_ALU64 | BPF_ADD | BPF_K, 2, 0, 0, -4),
+        instruction(BPF_ST | BPF_W | BPF_MEM, 10, 0, -4, 0),
+        instruction(
+            BPF_JMP | BPF_CALL,
+            0,
+            0,
+            0,
+            bpf_func_id::BPF_FUNC_map_lookup_elem as i32,
+        ),
+        instruction(BPF_JMP | BPF_JEQ | BPF_K, 0, 0, 1, 0),
+        instruction(BPF_STX | BPF_DW | BPF_ATOMIC, 0, 0, 0, BPF_LOAD_ACQ as i32),
+        instruction(BPF_JMP | BPF_EXIT, 0, 0, 0, 0),
+    ];
+    // SAFETY: bpf_attr accepts zeroed fields and padding.
+    let mut attr: bpf_attr = unsafe { mem::zeroed() };
+    // SAFETY: select the BPF_PROG_LOAD member; instruction and license storage stays live.
+    let load = unsafe { &mut attr.__bindgen_anon_3 };
+    load.prog_type = bpf_prog_type::BPF_PROG_TYPE_SCHED_CLS as u32;
+    load.insn_cnt = instructions.len() as u32;
+    load.insns = instructions.as_ptr() as u64;
+    load.license = c"GPL".as_ptr() as u64;
+    // SAFETY: attr and all referenced storage remain valid for the synchronous syscall.
+    let fd = unsafe {
+        syscalls::syscall3(
+            syscalls::Sysno::bpf,
+            bpf_cmd::BPF_PROG_LOAD as usize,
+            &attr as *const bpf_attr as usize,
+            mem::size_of::<bpf_attr>(),
+        )
+    }
+    .ok()?;
+    // SAFETY: BPF_PROG_LOAD returned a new descriptor.
+    let fd = unsafe { OwnedFd::from_raw_fd(fd as i32) };
+    // SAFETY: both UAPI structures accept all-zero initialization.
+    let mut info: bpf_prog_info = unsafe { mem::zeroed() };
+    let mut attr: bpf_attr = unsafe { mem::zeroed() };
+    attr.info.bpf_fd = fd.as_raw_fd() as u32;
+    attr.info.info = &mut info as *mut bpf_prog_info as u64;
+    attr.info.info_len = mem::size_of::<bpf_prog_info>() as u32;
+    // SAFETY: the descriptor and writable info buffer remain valid for this syscall.
+    unsafe {
+        syscalls::syscall3(
+            syscalls::Sysno::bpf,
+            bpf_cmd::BPF_OBJ_GET_INFO_BY_FD as usize,
+            &attr as *const bpf_attr as usize,
+            mem::size_of::<bpf_attr>(),
+        )
+    }
+    .ok()?;
+    (info.jited_prog_len > 0).then_some(())
+}
+
+// Userspace architecture and uname can describe an emulator rather than the kernel.
+fn kernel_supports_arena_tso() -> bool {
+    static SUPPORTED: OnceLock<bool> = OnceLock::new();
+    *SUPPORTED.get_or_init(|| {
+        // This advisory sysctl is absent in private network namespaces.
+        // Loaded programs still require a positive JIT size before execution.
+        if let Ok(jit) = std::fs::read_to_string("/proc/sys/net/core/bpf_jit_enable")
+            && !matches!(jit.trim().parse::<u32>(), Ok(value) if value > 0)
+        {
+            return false;
+        }
+        if let Ok(symbols) = std::fs::File::open("/proc/kallsyms")
+            && kernel_has_x64_bpf(std::io::BufReader::new(symbols))
+        {
+            return true;
+        }
+        native_init_is_x86_64()
+    })
+}
+
+fn kernel_has_x64_bpf(symbols: impl BufRead) -> bool {
+    for line in symbols.lines() {
+        let Ok(line) = line else {
+            return false;
+        };
+        if line.split_whitespace().nth(2) == Some("__x64_sys_bpf") {
+            return true;
+        }
+    }
+    false
+}
+
+fn native_init_is_x86_64() -> bool {
+    // Read another process: user-mode emulators may substitute their own guest identity.
+    // This fallback assumes a trusted init and proc filesystem.
+    if std::process::id() == 1 {
+        return false;
+    }
+    let Ok(mut executable) = std::fs::File::open("/proc/1/exe") else {
+        return false;
+    };
+    let mut header = [0; 20];
+    if std::io::Read::read_exact(&mut executable, &mut header).is_err() {
+        return false;
+    }
+    is_x86_64_elf(&header)
+}
+
+fn is_x86_64_elf(header: &[u8]) -> bool {
+    const ELFCLASS64: u8 = 2;
+    const ELFDATA2LSB: u8 = 1;
+    const EM_X86_64: u16 = 62;
+    header.len() >= 20
+        && header.starts_with(b"\x7fELF")
+        && header[4] == ELFCLASS64
+        && header[5] == ELFDATA2LSB
+        && u16::from_le_bytes([header[18], header[19]]) == EM_X86_64
+}
+
+#[cfg(test)]
+mod arena_read_policy_tests {
+    use super::{is_x86_64_elf, kernel_has_x64_bpf, with_arena_read_fallback};
+    use flowcone_common::{ARENA_READ_CAS, ARENA_READ_X86_TSO};
+    use std::io::{self, BufReader, Cursor, Read};
+
+    #[test]
+    fn init_identity_requires_a_complete_native_64bit_header() {
+        let mut header = [0u8; 20];
+        header[..4].copy_from_slice(b"\x7fELF");
+        header[4] = 2;
+        header[5] = 1;
+        header[18..20].copy_from_slice(&62u16.to_le_bytes());
+        assert!(is_x86_64_elf(&header));
+        assert!(!is_x86_64_elf(&header[..19]));
+        for (offset, value) in [(0, 0), (4, 1), (5, 2), (18, 3), (18, 183)] {
+            let mut other = header;
+            other[offset] = value;
+            assert!(!is_x86_64_elf(&other));
+        }
+    }
+
+    #[test]
+    fn architecture_requires_an_exact_kernel_symbol() {
+        for symbol in [
+            "__ia32_sys_bpf",
+            "__arm64_sys_bpf",
+            "__x64_sys_bpf.isra.0",
+            "prefix__x64_sys_bpf",
+        ] {
+            assert!(!kernel_has_x64_bpf(Cursor::new(format!(
+                "0000000000000000 T {symbol}\n"
+            ))));
+        }
+        assert!(kernel_has_x64_bpf(Cursor::new(
+            b"0000000000000000 T __x64_sys_bpf\n"
+        )));
+        assert!(!kernel_has_x64_bpf(Cursor::new(b"# __x64_sys_bpf\n")));
+    }
+
+    #[test]
+    fn missing_jit_reloads_once_in_cas_mode() {
+        let mut attempts = Vec::new();
+        let result = with_arena_read_fallback(ARENA_READ_X86_TSO, |mode| {
+            attempts.push(mode);
+            if mode == ARENA_READ_X86_TSO {
+                Err(Box::new(crate::data_plane::ArenaReadJitRequired {
+                    program: "target".into(),
+                }))
+            } else {
+                Ok(mode)
+            }
+        })
+        .unwrap();
+        assert_eq!(result, ARENA_READ_CAS);
+        assert_eq!(attempts, [ARENA_READ_X86_TSO, ARENA_READ_CAS]);
+    }
+
+    #[test]
+    fn unrelated_load_errors_do_not_select_another_mode() {
+        let mut attempts = Vec::new();
+        let result = with_arena_read_fallback::<()>(ARENA_READ_X86_TSO, |mode| {
+            attempts.push(mode);
+            Err(io::Error::other("verifier rejected packet access").into())
+        });
+        assert!(result.is_err());
+        assert_eq!(attempts, [ARENA_READ_X86_TSO]);
+    }
+
+    #[test]
+    fn unreadable_kernel_symbols_do_not_enable_tso() {
+        struct Unreadable;
+        impl Read for Unreadable {
+            fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
+                Err(io::Error::other("unreadable kallsyms"))
+            }
+        }
+        assert!(!kernel_has_x64_bpf(BufReader::new(Unreadable)));
+        assert!(!kernel_has_x64_bpf(Cursor::new(b"")));
+    }
+}
+
+fn preferred_arena_read_mode() -> u32 {
+    if kernel_supports_standard_acquire() {
+        ARENA_READ_STANDARD_ACQUIRE
+    } else if kernel_supports_arena_tso() {
+        ARENA_READ_X86_TSO
+    } else {
+        ARENA_READ_CAS
+    }
+}
+
+fn selected_arena_read_mode() -> u32 {
+    #[cfg(test)]
+    if let Ok(mode) = std::env::var("FLOWCONE_TEST_ARENA_READ_MODE") {
+        return match mode.as_str() {
+            "auto" => preferred_arena_read_mode(),
+            "cas" => ARENA_READ_CAS,
+            "x86-tso" => ARENA_READ_X86_TSO,
+            "standard" => ARENA_READ_STANDARD_ACQUIRE,
+            other => panic!("unknown arena read mode: {other}"),
+        };
+    }
+    preferred_arena_read_mode()
+}
+
+fn arena_read_mode_name(mode: u32) -> &'static str {
+    match mode {
+        ARENA_READ_X86_TSO => "x86-tso",
+        ARENA_READ_STANDARD_ACQUIRE => "load-acquire",
+        _ => "cas",
+    }
+}
+
+fn load_data_plane_with_read_mode(
+    iface: &str,
+    mode: u32,
+    mut load: impl FnMut(u32) -> Result<Ebpf, Box<dyn std::error::Error>>,
+) -> Result<DataPlane, Box<dyn std::error::Error>> {
+    with_arena_read_fallback(mode, |mode| {
+        DataPlane::load_with_read_mode(load(mode)?, iface, mode)
+    })
+}
+
+fn with_arena_read_fallback<T>(
+    mode: u32,
+    mut load: impl FnMut(u32) -> Result<T, Box<dyn std::error::Error>>,
+) -> Result<T, Box<dyn std::error::Error>> {
+    let mut mode = mode;
+    loop {
+        match load(mode) {
+            Err(error)
+                if mode != ARENA_READ_CAS
+                    && error
+                        .downcast_ref::<data_plane::ArenaReadJitRequired>()
+                        .is_some() =>
+            {
+                mode = if mode == ARENA_READ_STANDARD_ACQUIRE && kernel_supports_arena_tso() {
+                    ARENA_READ_X86_TSO
+                } else {
+                    ARENA_READ_CAS
+                };
+                eprintln!(
+                    "flowcone: arena reads falling back to {}: {error}",
+                    arena_read_mode_name(mode)
+                );
+            }
+            other => return other,
+        }
+    }
+}
+
+#[cfg(test)]
+fn load_ebpf_object(
+    custom_btf: Option<&aya::Btf>,
+    enable_v4: bool,
+    enable_v6: bool,
+    level: VerifierLogLevel,
+) -> Result<Ebpf, EbpfError> {
+    load_ebpf_object_with_read_mode(
+        custom_btf,
+        enable_v4,
+        enable_v6,
+        level,
+        selected_arena_read_mode(),
+    )
+}
+
+fn load_ebpf_object_with_read_mode(
+    custom_btf: Option<&aya::Btf>,
+    enable_v4: bool,
+    enable_v6: bool,
+    level: VerifierLogLevel,
+    mode: u32,
+) -> Result<Ebpf, EbpfError> {
+    let mode = match mode {
+        ARENA_READ_X86_TSO | ARENA_READ_STANDARD_ACQUIRE => mode,
+        _ => ARENA_READ_CAS,
+    };
+    let mut loader = EbpfLoader::new();
+    loader.override_global("ARENA_READ_MODE", &mode, true);
+    shrink_disabled_family_maps(&mut loader, enable_v4, enable_v6);
+    if let Some(b) = custom_btf {
+        loader.btf(b);
+    } else {
+        loader.btf_source(btf::load_kernel_btf_with);
+    }
+    loader.verifier_log_level(level);
+    loader.load(EBPF_BYTES)
+}
+
+/// Dispatcher availability, independent of enabled protocol families.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum AttachmentHealth {
+    Ready,
+    TailRetry,
+    Unavailable,
+}
+
+impl AttachmentHealth {
+    fn available(self) -> bool {
+        self != Self::Unavailable
+    }
+
+    fn needs_retry(self) -> bool {
+        self != Self::Ready
+    }
+}
+
+/// Polling deadline measured from the last address probe.
+struct FallbackProbeTimer {
+    last_probe: Instant,
+}
+
+impl FallbackProbeTimer {
+    fn remaining(&self, now: Instant, has_wan_addr: bool) -> Duration {
+        let interval = Duration::from_secs(if has_wan_addr { 5 } else { 1 });
+        interval.saturating_sub(now.saturating_duration_since(self.last_probe))
+    }
+
+    fn record_probe(&mut self, now: Instant) {
+        self.last_probe = now;
+    }
+}
+
+/// Applied configuration and interface state.
 struct AppliedState {
     l2_len: u32,
+    l2_known: bool,
     ip4: u32,
     ip6: [u8; 16],
     effective_v6: u32,
@@ -457,13 +535,50 @@ struct AppliedState {
     liveness: bool,
     ifindex: u32,
     present: bool,
+    attachments: AttachmentHealth,
+}
+
+impl AppliedState {
+    fn liveness_active(&self) -> bool {
+        self.attachments.available() && self.liveness && (self.v4_enabled || self.effective_v6 != 0)
+    }
+
+    /// Return whether dispatcher recovery requires configuration publication.
+    fn record_attachment_result(
+        &mut self,
+        result: Result<(), AttachmentError>,
+        retry_deadline: &mut Option<Instant>,
+        withdraw_bypass: impl FnOnce(),
+        disable_families: impl FnOnce(),
+    ) -> bool {
+        let was_available = self.attachments.available();
+        match result {
+            Ok(()) => self.attachments = AttachmentHealth::Ready,
+            Err(e) => {
+                eprintln!("flowcone: attachment repair failed: {e}; will retry");
+                *retry_deadline = Some(Instant::now() + RETRY_INTERVAL);
+                if e.pair_healthy {
+                    self.attachments = AttachmentHealth::TailRetry;
+                } else {
+                    self.attachments = AttachmentHealth::Unavailable;
+                    withdraw_bypass();
+                    disable_families();
+                    self.v4_enabled = false;
+                    self.effective_v6 = 0;
+                    self.liveness = false;
+                }
+            }
+        }
+        !was_available && self.attachments.available()
+    }
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let config = match config::parse_args() {
-        Ok(c) => c,
+        Ok(CliAction::Run(c)) => c,
+        Ok(CliAction::ExitOk) => return Ok(()),
         Err(e) => {
-            eprintln!("Error: {}", e);
+            eprintln!("flowcone: error: {}", e);
             std::process::exit(1);
         }
     };
@@ -474,16 +589,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         config.enable_v4, config.enable_v6, config.min_port, config.max_port, config.timeout_sec
     );
 
-    // Self-pipe for async-signal-safe shutdown notification
     let (sig_read_end, sig_write_end) = rustix::pipe::pipe_with(rustix::pipe::PipeFlags::CLOEXEC)?;
-
-    // Second self-pipe: wakes the address/watch thread on SIGHUP and shutdown.
     let (wake_read_end, wake_write_end) = rustix::pipe::pipe_with(
         rustix::pipe::PipeFlags::CLOEXEC | rustix::pipe::PipeFlags::NONBLOCK,
     )?;
 
-    // React to netlink link/address events instead of polling.
-    let monitor = match netlink::EventMonitor::new() {
+    let mut monitor = match netlink::EventMonitor::new() {
         Ok(monitor) => Some(monitor),
         Err(e) => {
             eprintln!(
@@ -494,7 +605,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
     };
     setup_signals(sig_write_end, wake_write_end);
-    let notifier = Arc::new(ShutdownNotifier::new());
 
     let iface_path = format!("/sys/class/net/{}", config.iface);
     if !Path::new(&iface_path).exists() {
@@ -502,190 +612,472 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             "flowcone: waiting for interface {} to be ready...",
             config.iface
         );
-        while RUNNING.load(Ordering::Relaxed) {
-            if Path::new(&iface_path).exists() {
-                println!("flowcone: interface {} is now ready", config.iface);
-                break;
+        while RUNNING.load(Ordering::Relaxed) && !Path::new(&iface_path).exists() {
+            let mon_fd = monitor
+                .as_ref()
+                .map(|m| m.as_fd())
+                .unwrap_or(sig_read_end.as_fd());
+            let mut wait_fds = [
+                PollFd::new(&sig_read_end, PollFlags::IN),
+                PollFd::new(
+                    &mon_fd,
+                    if monitor.is_some() {
+                        PollFlags::IN | PollFlags::ERR
+                    } else {
+                        PollFlags::empty()
+                    },
+                ),
+            ];
+            let wait_slice = if monitor.is_some() {
+                &mut wait_fds[..2]
+            } else {
+                &mut wait_fds[..1]
+            };
+            let wait_ts = if monitor.is_some() {
+                Timespec {
+                    tv_sec: 2,
+                    tv_nsec: 0,
+                }
+            } else {
+                Timespec {
+                    tv_sec: 0,
+                    tv_nsec: 500_000_000,
+                }
+            };
+            if let Ok(n) = poll(wait_slice, Some(&wait_ts))
+                && n > 0
+            {
+                let sig_ready = wait_slice[0].revents().contains(PollFlags::IN);
+                let mon_ready = monitor.is_some()
+                    && wait_slice[1]
+                        .revents()
+                        .intersects(PollFlags::IN | PollFlags::ERR);
+                if sig_ready {
+                    break;
+                }
+                if mon_ready && let Some(ref mut m) = monitor {
+                    let _ = m.drain_relevant(0, &config.iface);
+                }
             }
-            if !notifier.wait_timeout(Duration::from_millis(500)) {
-                break;
-            }
+        }
+        if Path::new(&iface_path).exists() {
+            println!("flowcone: interface {} is now ready", config.iface);
         }
     }
     if !RUNNING.load(Ordering::Relaxed) {
         return Ok(());
     }
+    if let Some(ref mut m) = monitor {
+        let _ = m.drain_relevant(0, &config.iface);
+    }
 
-    let btf = btf::find_btf(config.btf_path.as_deref());
-
-    // Without the verifier log first: it does not fit aya's buffer (E2BIG).
-    // On failure retry with the log so the verifier reason is reported.
-    let mut bpf = {
-        let mut loader = EbpfLoader::new();
-        if let Some(ref b) = btf {
-            loader.btf(Some(b));
-        }
-        loader.verifier_log_level(VerifierLogLevel::DISABLE);
-        match loader.load(EBPF_BYTES) {
-            Ok(bpf) => bpf,
-            Err(first) => {
+    let verifier_log = std::env::var_os("FLOWCONE_VERIFIER_LOG").is_some();
+    let mut data_plane = {
+        let custom_btf = btf::load_custom_btf(config.btf_path.as_deref())?;
+        let first_level = if verifier_log {
+            VerifierLogLevel::DEBUG
+        } else {
+            VerifierLogLevel::DISABLE
+        };
+        let try_load = |level| -> Result<DataPlane, Box<dyn std::error::Error>> {
+            load_data_plane_with_read_mode(&config.iface, selected_arena_read_mode(), |mode| {
+                Ok(load_ebpf_object_with_read_mode(
+                    custom_btf.as_ref(),
+                    config.enable_v4,
+                    config.enable_v6,
+                    level,
+                    mode,
+                )?)
+            })
+        };
+        match try_load(first_level) {
+            Ok(dp) => dp,
+            Err(first) if !verifier_log => {
                 eprintln!(
                     "flowcone: eBPF load without verifier log failed ({}), retrying with log",
                     first
                 );
-                let mut loader = EbpfLoader::new();
-                if let Some(ref b) = btf {
-                    loader.btf(Some(b));
-                }
-                loader.verifier_log_level(VerifierLogLevel::VERBOSE);
-                loader.load(EBPF_BYTES)?
+                try_load(VerifierLogLevel::DEBUG)?
             }
+            Err(first) => return Err(first),
         }
     };
 
-    let session_mgr = Arc::new(Mutex::new(SessionManager::new(
-        Array::try_from(bpf.take_map("CONFIG").ok_or("map CONFIG not found")?)?,
-        Array::try_from(
-            bpf.take_map("ACTIVE_CONFIG")
-                .ok_or("map ACTIVE_CONFIG not found")?,
-        )?,
-        HashMap::try_from(
-            bpf.take_map("OUTBOUND_BINDINGS_V4")
-                .ok_or("map OUTBOUND_BINDINGS_V4 not found")?,
-        )?,
-        HashMap::try_from(
-            bpf.take_map("INBOUND_BINDINGS_V4")
-                .ok_or("map INBOUND_BINDINGS_V4 not found")?,
-        )?,
-        HashMap::try_from(
-            bpf.take_map("OUTBOUND_BINDINGS_V6")
-                .ok_or("map OUTBOUND_BINDINGS_V6 not found")?,
-        )?,
-        HashMap::try_from(
-            bpf.take_map("INBOUND_BINDINGS_V6")
-                .ok_or("map INBOUND_BINDINGS_V6 not found")?,
-        )?,
-        Queue::try_from(
-            bpf.take_map("SESSION_EVENTS_V4")
-                .ok_or("map SESSION_EVENTS_V4 not found")?,
-        )?,
-        Queue::try_from(
-            bpf.take_map("SESSION_EVENTS_V6")
-                .ok_or("map SESSION_EVENTS_V6 not found")?,
-        )?,
-        Array::try_from(bpf.take_map("GC_FLAGS").ok_or("map GC_FLAGS not found")?)?,
-        Array::try_from(
-            bpf.take_map("PORT_FREE_V4")
-                .ok_or("map PORT_FREE_V4 not found")?,
-        )?,
-        Array::try_from(
-            bpf.take_map("PORT_FREE_V6")
-                .ok_or("map PORT_FREE_V6 not found")?,
-        )?,
-        Array::try_from(
-            bpf.take_map("RESERVED_V4")
-                .ok_or("map RESERVED_V4 not found")?,
-        )?,
-        Array::try_from(
-            bpf.take_map("RESERVED_V6")
-                .ok_or("map RESERVED_V6 not found")?,
-        )?,
-        Queue::try_from(
-            bpf.take_map("FREE_EVEN_V4")
-                .ok_or("map FREE_EVEN_V4 not found")?,
-        )?,
-        Queue::try_from(
-            bpf.take_map("FREE_ODD_V4")
-                .ok_or("map FREE_ODD_V4 not found")?,
-        )?,
-        Queue::try_from(
-            bpf.take_map("FREE_EVEN_V6")
-                .ok_or("map FREE_EVEN_V6 not found")?,
-        )?,
-        Queue::try_from(
-            bpf.take_map("FREE_ODD_V6")
-                .ok_or("map FREE_ODD_V6 not found")?,
-        )?,
-        Array::try_from(
-            bpf.take_map("PORT_FLAGS")
-                .ok_or("map PORT_FLAGS not found")?,
-        )?,
-    )));
-    if let Ok(mut mgr) = session_mgr.lock() {
-        mgr.configure_port_pool(config.min_port, config.max_port);
-        mgr.init_port_pool(config.enable_v4, config.enable_v6);
-        mgr.reserve_local_ports();
+    println!(
+        "flowcone: arena reads: {}",
+        arena_read_mode_name(data_plane.arena_read_mode())
+    );
+
+    let mut session_mgr = {
+        let bpf = data_plane.bpf_mut();
+        let gc = gc::GcRunner::new(bpf)?;
+        SessionManager::new(
+            SessionMaps {
+                config_map: take_map!(bpf, "CONFIG", Array<MapData, GlobalConfig>),
+                active_map: take_map!(bpf, "ACTIVE_CONFIG", Array<MapData, u32>),
+                ob_map4: take_map!(bpf, "OUTBOUND_BINDINGS_V4", HashMap<MapData, EndpointKey4, u64>),
+                port_arena4: take_map!(bpf, "PORT_ARENA_V4", Array<MapData, PortArena4>),
+                frag_in4: take_map!(bpf, "FRAG_IN_V4", HashMap<MapData, FragKey4, u64>),
+                frag_arena_in4: take_map!(bpf, "FRAG_ARENA_IN_V4", Array<MapData, FragArena4>),
+                frag_bitmap_in4: take_map!(bpf, "FRAG_BITMAP_IN_V4", Array<MapData, u64>),
+                frag_out4: take_map!(bpf, "FRAG_OUT_V4", HashMap<MapData, FragKey4, u64>),
+                frag_arena_out4: take_map!(bpf, "FRAG_ARENA_OUT_V4", Array<MapData, FragArena4>),
+                frag_bitmap_out4: take_map!(bpf, "FRAG_BITMAP_OUT_V4", Array<MapData, u64>),
+                ob_map6: take_map!(bpf, "OUTBOUND_BINDINGS_V6", HashMap<MapData, EndpointKey6, u64>),
+                port_arena6: take_map!(bpf, "PORT_ARENA_V6", Array<MapData, PortArena6>),
+                frag_in6: take_map!(bpf, "FRAG_IN_V6", HashMap<MapData, FragKey6, u64>),
+                frag_arena_in6: take_map!(bpf, "FRAG_ARENA_IN_V6", Array<MapData, FragArena6>),
+                frag_bitmap_in6: take_map!(bpf, "FRAG_BITMAP_IN_V6", Array<MapData, u64>),
+                frag_out6: take_map!(bpf, "FRAG_OUT_V6", HashMap<MapData, FragKey6, u64>),
+                frag_arena_out6: take_map!(bpf, "FRAG_ARENA_OUT_V6", Array<MapData, FragArena6>),
+                frag_bitmap_out6: take_map!(bpf, "FRAG_BITMAP_OUT_V6", Array<MapData, u64>),
+                events4: take_map!(bpf, "SESSION_EVENTS_V4", RingBuf<MapData>),
+                events6: take_map!(bpf, "SESSION_EVENTS_V6", RingBuf<MapData>),
+                gc_flags: take_map!(bpf, "GC_FLAGS", Array<MapData, u32>),
+                bitmap_even4: take_map!(bpf, "BITMAP_EVEN_V4", Array<MapData, u64>),
+                bitmap_odd4: take_map!(bpf, "BITMAP_ODD_V4", Array<MapData, u64>),
+                bitmap_even6: take_map!(bpf, "BITMAP_EVEN_V6", Array<MapData, u64>),
+                bitmap_odd6: take_map!(bpf, "BITMAP_ODD_V6", Array<MapData, u64>),
+                port_flags: take_map!(bpf, "PORT_FLAGS", Array<MapData, u32>),
+            },
+            config.enable_v4,
+            config.enable_v6,
+            quiescence::BpfQuiescence::new()?,
+            gc,
+        )?
+    };
+
+    let mut udp_scanner = LocalUdpScanner::new();
+    session_mgr.configure_port_pool(config.min_port, config.max_port);
+    session_mgr.init_port_pool(config.enable_v4, config.enable_v6);
+    session_mgr.reserve_local_ports(&mut udp_scanner);
+
+    let initial_l2 = netlink::get_iface_l2_len(&config.iface);
+    match initial_l2 {
+        Some(l2_len) => {
+            if config.verbose {
+                println!(
+                    "flowcone: detected L2 header length: {} bytes for interface {}",
+                    l2_len, config.iface
+                );
+            }
+        }
+        None => eprintln!(
+            "flowcone: interface {} TYPE unreadable; NAT stays disabled",
+            config.iface
+        ),
     }
 
-    let l2_len = netlink::get_iface_l2_len(&config.iface);
-    if config.verbose {
-        println!(
-            "flowcone: detected L2 header length: {} bytes for interface {}",
-            l2_len, config.iface
-        );
-    }
-
-    let data_plane = Arc::new(Mutex::new(DataPlane::start(bpf, &config.iface)?));
+    data_plane.attach(true, true)?;
+    let mut firewall_mgr = FirewallManager::new();
     let start_ifindex = netlink::get_ifindex(&config.iface).unwrap_or(0);
 
-    let ip_session = Arc::clone(&session_mgr);
-    let ip_dp = Arc::clone(&data_plane);
-    let ip_cfg = config.clone();
-    let ip_notifier = Arc::clone(&notifier);
-    let ip_thread = thread::spawn(move || {
-        let mut last_reserve_scan = Instant::now();
-        let mut applied = AppliedState {
-            l2_len,
-            ip4: 0,
-            ip6: [0u8; 16],
-            effective_v6: 0,
-            v4_enabled: false,
-            v6_masq: false,
-            liveness: false,
-            ifindex: start_ifindex,
-            present: start_ifindex != 0,
-        };
-        let mut attach_timer = Instant::now();
+    let mut applied = AppliedState {
+        l2_len: initial_l2.unwrap_or(0),
+        l2_known: initial_l2.is_some(),
+        ip4: 0,
+        ip6: [0u8; 16],
+        effective_v6: 0,
+        v4_enabled: false,
+        v6_masq: false,
+        liveness: false,
+        ifindex: start_ifindex,
+        present: start_ifindex != 0,
+        attachments: AttachmentHealth::Ready,
+    };
+    let mut frag_epoch4: u32 = 0;
+    let mut frag_epoch6: u32 = 0;
+    let mut clear_frag4 = false;
+    let mut clear_frag6 = false;
+    let mut flush_v4 = false;
+    let mut flush_v6 = false;
+    let mut l2_warned = initial_l2.is_none();
+    let mut last_attach_check = Instant::now();
+    let mut last_reserve_scan = Instant::now();
+    let mut last_liveness_refresh = Instant::now();
+    let mut last_gc_run = Instant::now();
+    let gc_base_interval = Duration::from_secs(config.gc_interval_sec.max(1));
+    let mut gc_interval = gc_base_interval;
+    let mut rng_state = get_monotonic_coarse_ns() ^ 0x9e3779b97f4a7c15;
+    let mut has_net_event = true;
+    let mut retry_deadline: Option<Instant> = None;
+    let mut fallback_probe_timer = monitor.is_none().then(|| FallbackProbeTimer {
+        last_probe: Instant::now(),
+    });
 
-        loop {
-            let mut config_dirty = false;
-            let mut reattach = false;
+    while RUNNING.load(Ordering::SeqCst) {
+        let now_instant = Instant::now();
+        let time_to_gc = gc_interval.saturating_sub(last_gc_run.elapsed());
+        let liveness_active_cur = config.manage_nft && applied.liveness_active();
+        let active_reserve_interval = if session_mgr.is_idle() && !liveness_active_cur {
+            IDLE_RESERVE_SCAN_INTERVAL
+        } else {
+            RESERVE_SCAN_INTERVAL
+        };
+        let time_to_reserve = active_reserve_interval.saturating_sub(last_reserve_scan.elapsed());
+        let time_to_attach = if applied.present {
+            REATTACH_INTERVAL.saturating_sub(last_attach_check.elapsed())
+        } else {
+            Duration::from_secs(3600)
+        };
+        let time_to_liveness = if liveness_active_cur {
+            LIVENESS_REFRESH_INTERVAL.saturating_sub(last_liveness_refresh.elapsed())
+        } else {
+            Duration::from_secs(3600)
+        };
+        let time_to_retry = retry_deadline
+            .map(|d| d.saturating_duration_since(now_instant))
+            .unwrap_or(Duration::from_secs(3600));
+        let mut next_wake = time_to_gc
+            .min(time_to_reserve)
+            .min(time_to_attach)
+            .min(time_to_liveness)
+            .min(time_to_retry);
+
+        if let Some(timer) = &fallback_probe_timer {
+            let has_wan_addr = (!config.enable_v4 || applied.ip4 != 0)
+                && (!config.enable_v6 || applied.ip6 != [0u8; 16]);
+            next_wake = next_wake.min(timer.remaining(now_instant, has_wan_addr));
+        }
+
+        let immediate_probe = has_net_event
+            || RESYNC_REQUESTED.load(Ordering::Relaxed)
+            || retry_deadline.is_some_and(|d| now_instant >= d);
+        let next_wake = if immediate_probe {
+            Duration::ZERO
+        } else {
+            next_wake.clamp(Duration::from_millis(1), Duration::from_secs(60))
+        };
+        let ts = Timespec {
+            tv_sec: next_wake.as_secs() as i64,
+            tv_nsec: next_wake.subsec_nanos() as i64,
+        };
+
+        let (sig_ready, wake_ready, ev4_ready, ev6_ready, mon_ready) = {
+            let (ev4_fd, ev6_fd) = session_mgr.event_fds();
+            let mon_borrowed = monitor
+                .as_ref()
+                .map(|m| m.as_fd())
+                .unwrap_or(sig_read_end.as_fd());
+            let mut poll_fds = [
+                PollFd::new(&sig_read_end, PollFlags::IN),
+                PollFd::new(&wake_read_end, PollFlags::IN),
+                PollFd::new(
+                    &ev4_fd,
+                    if config.enable_v4 {
+                        PollFlags::IN
+                    } else {
+                        PollFlags::empty()
+                    },
+                ),
+                PollFd::new(
+                    &ev6_fd,
+                    if config.enable_v6 {
+                        PollFlags::IN
+                    } else {
+                        PollFlags::empty()
+                    },
+                ),
+                PollFd::new(
+                    &mon_borrowed,
+                    if monitor.is_some() {
+                        PollFlags::IN | PollFlags::ERR
+                    } else {
+                        PollFlags::empty()
+                    },
+                ),
+            ];
+            let poll_slice = if monitor.is_some() {
+                &mut poll_fds[..5]
+            } else {
+                &mut poll_fds[..4]
+            };
+
+            match poll(poll_slice, Some(&ts)) {
+                Ok(_) => {}
+                Err(rustix::io::Errno::INTR) => {
+                    if !RUNNING.load(Ordering::SeqCst) {
+                        break;
+                    }
+                }
+                Err(e) => {
+                    eprintln!("flowcone: poll error: {:?}", e);
+                    break;
+                }
+            }
+
+            (
+                poll_fds[0].revents().contains(PollFlags::IN),
+                poll_fds[1].revents().contains(PollFlags::IN),
+                poll_fds[2].revents().contains(PollFlags::IN),
+                poll_fds[3].revents().contains(PollFlags::IN),
+                monitor.is_some()
+                    && poll_fds[4]
+                        .revents()
+                        .intersects(PollFlags::IN | PollFlags::ERR),
+            )
+        };
+
+        if sig_ready || !RUNNING.load(Ordering::SeqCst) {
+            break;
+        }
+
+        if wake_ready {
+            let mut buf = [0u8; 32];
+            let mut eof = false;
+            while let Ok(n) = rustix::io::read(&wake_read_end, &mut buf) {
+                if n == 0 {
+                    eof = true;
+                    break;
+                }
+            }
+            if eof {
+                eprintln!("flowcone: wake pipe closed, exiting reactor");
+                break;
+            }
+            has_net_event = true;
+        }
+
+        if mon_ready
+            && let Some(ref mut m) = monitor
+            && m.drain_relevant(applied.ifindex, &config.iface)
+        {
+            has_net_event = true;
+        }
+
+        if ev4_ready || ev6_ready {
+            let now_sec = get_monotonic_coarse_sec();
+            let was_idle = session_mgr.is_idle();
+            let drained = session_mgr.drain_events(now_sec, config.timeout_sec as u32);
+            if ((was_idle && !session_mgr.is_idle()) || drained > 0)
+                && gc_interval > gc_base_interval
+            {
+                gc_interval = gc_base_interval;
+            }
+        }
+
+        if last_gc_run.elapsed() >= gc_interval {
+            let now_sec = get_monotonic_coarse_sec();
+            let (v4_swept, v6_swept, backlog) =
+                session_mgr.gc_tick(now_sec, config.timeout_sec as u32);
+            if config.verbose && (v4_swept > 0 || v6_swept > 0) {
+                println!(
+                    "flowcone: swept {} v4 and {} v6 expired sessions",
+                    v4_swept, v6_swept
+                );
+            }
+            if backlog {
+                gc_interval = Duration::from_millis(5);
+            } else if session_mgr.is_idle() {
+                gc_interval = Duration::from_secs(300);
+            } else {
+                rng_state = rng_state.wrapping_mul(6364136223846793005).wrapping_add(1);
+                let jitter_ms = ((rng_state >> 33) % 501) as i64 - 250;
+                let target_ms = (gc_base_interval.as_millis() as i64 + jitter_ms).max(500) as u64;
+                gc_interval = Duration::from_millis(target_ms);
+            }
+            last_gc_run = Instant::now();
+        }
+
+        let liveness_active = config.manage_nft && applied.liveness_active();
+        let reserve_interval = if session_mgr.is_idle() && !liveness_active {
+            IDLE_RESERVE_SCAN_INTERVAL
+        } else {
+            RESERVE_SCAN_INTERVAL
+        };
+        let reserve_elapsed = last_reserve_scan.elapsed();
+        let liveness_elapsed = last_liveness_refresh.elapsed();
+        let reserve_due = reserve_elapsed >= reserve_interval
+            || (liveness_active
+                && liveness_elapsed >= LIVENESS_REFRESH_INTERVAL
+                && reserve_elapsed + PERIODIC_COALESCE_SLACK >= reserve_interval);
+        if reserve_due {
+            session_mgr.reserve_local_ports(&mut udp_scanner);
+            last_reserve_scan = Instant::now();
+        }
+
+        let resync = RESYNC_REQUESTED.swap(false, Ordering::Relaxed);
+        let retry_due = retry_deadline.is_some_and(|d| Instant::now() >= d);
+        if retry_due {
+            retry_deadline = None;
+        }
+        let reattach_due = applied.present && last_attach_check.elapsed() >= REATTACH_INTERVAL;
+        let fallback_probe_due = fallback_probe_timer.as_ref().is_some_and(|timer| {
+            let has_wan_addr = (!config.enable_v4 || applied.ip4 != 0)
+                && (!config.enable_v6 || applied.ip6 != [0u8; 16]);
+            timer.remaining(Instant::now(), has_wan_addr).is_zero()
+        });
+        let needs_probe = has_net_event || resync || retry_due || fallback_probe_due;
+
+        let mut rotated_on_probe = false;
+        if needs_probe {
+            has_net_event = false;
+            if let Some(timer) = &mut fallback_probe_timer {
+                timer.record_probe(Instant::now());
+            }
+            let mut config_dirty = resync || retry_due;
+            let mut reattach = retry_due && applied.attachments.needs_retry();
             let mut force_new_attach = false;
             let mut notable = false;
             let mut resolved_ip4 = applied.ip4;
             let mut resolved_ip6 = applied.ip6;
 
-            // A re-created interface (PPPoE/WireGuard reconnect) lost its
-            // links; the periodic check below covers what the ifindex cannot.
-            let cur_ifindex = netlink::get_ifindex(&ip_cfg.iface).unwrap_or(0);
+            match netlink::get_iface_l2_len(&config.iface) {
+                Some(l2) => {
+                    if !applied.l2_known || applied.l2_len != l2 {
+                        applied.l2_len = l2;
+                        applied.l2_known = true;
+                        l2_warned = false;
+                        config_dirty = true;
+                    }
+                }
+                None => {
+                    if applied.l2_known {
+                        applied.l2_known = false;
+                        config_dirty = true;
+                    }
+                    if !l2_warned {
+                        eprintln!(
+                            "flowcone: interface {} TYPE unreadable; NAT stays disabled",
+                            config.iface
+                        );
+                        l2_warned = true;
+                    }
+                }
+            }
+
+            let cur_ifindex = netlink::get_ifindex(&config.iface).unwrap_or(0);
             let present = cur_ifindex != 0;
             if present && (!applied.present || cur_ifindex != applied.ifindex) {
                 println!(
                     "flowcone: interface {} re-created (ifindex {} -> {}), re-attaching",
-                    ip_cfg.iface, applied.ifindex, cur_ifindex
+                    config.iface, applied.ifindex, cur_ifindex
                 );
-                applied.l2_len = netlink::get_iface_l2_len(&ip_cfg.iface);
                 reattach = true;
                 force_new_attach = true;
                 notable = true;
                 config_dirty = true;
-                attach_timer = Instant::now();
-            } else if present && attach_timer.elapsed() >= REATTACH_INTERVAL {
-                attach_timer = Instant::now();
+                last_attach_check = Instant::now();
+            } else if !present {
+                applied.ifindex = 0;
+            } else if reattach_due {
+                last_attach_check = Instant::now();
                 reattach = true;
             }
             applied.present = present;
 
-            // Explicit resync request (SIGHUP from the init script).
-            let resync = RESYNC_REQUESTED.swap(false, Ordering::Relaxed);
-            if resync {
-                config_dirty = true;
-            }
-
-            // A failed query is transient, not "the interface lost its address".
-            let iface_addrs = netlink::get_iface_addrs(cur_ifindex);
-
-            if ip_cfg.enable_v4 {
+            let cur_v4 = if applied.ip4 != 0 {
+                Some(applied.ip4.to_ne_bytes())
+            } else {
+                None
+            };
+            let cur_v6 = if applied.ip6 != [0u8; 16] {
+                Some(applied.ip6)
+            } else {
+                None
+            };
+            let iface_addrs = netlink::get_iface_addrs(cur_ifindex, cur_v4, cur_v6);
+            if config.enable_v4 {
                 match iface_addrs.as_ref().map(|a| a.v4) {
                     Ok(Some(ip4_bytes)) => {
                         let ip4 = u32::from_ne_bytes(ip4_bytes);
@@ -696,10 +1088,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                             );
                             if applied.ip4 != 0 {
                                 println!("flowcone: flushing stale v4 mappings");
-                                if let Ok(mut mgr) = ip_session.lock() {
-                                    mgr.clear_v4_mappings();
-                                }
                             }
+                            flush_v4 = true;
+                            frag_epoch4 = frag_epoch4.wrapping_add(1);
+                            clear_frag4 |= frag_epoch4 == 0;
                             applied.ip4 = ip4;
                             resolved_ip4 = ip4;
                             config_dirty = true;
@@ -708,13 +1100,17 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     Ok(None) => {
                         if applied.ip4 != 0 {
                             println!("flowcone: WAN interface lost IPv4");
+                            flush_v4 = true;
+                            frag_epoch4 = frag_epoch4.wrapping_add(1);
+                            clear_frag4 |= frag_epoch4 == 0;
                             applied.ip4 = 0;
                             resolved_ip4 = 0;
                             config_dirty = true;
                         }
                     }
                     Err(e) => {
-                        if ip_cfg.verbose {
+                        retry_deadline = Some(Instant::now() + RETRY_INTERVAL);
+                        if config.verbose {
                             eprintln!(
                                 "flowcone: warning: transient netlink address query error: {:?}",
                                 e
@@ -724,17 +1120,17 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 }
             }
 
-            if ip_cfg.enable_v6 {
+            if config.enable_v6 {
                 match iface_addrs.as_ref().map(|a| a.v6) {
                     Ok(Some(ip6)) => {
                         if ip6 != applied.ip6 {
                             println!("flowcone: WAN IPv6 updated to {}", Ipv6Addr::from(ip6));
                             if applied.ip6 != [0u8; 16] {
                                 println!("flowcone: flushing stale v6 mappings");
-                                if let Ok(mut mgr) = ip_session.lock() {
-                                    mgr.clear_v6_mappings();
-                                }
                             }
+                            flush_v6 = true;
+                            frag_epoch6 = frag_epoch6.wrapping_add(1);
+                            clear_frag6 |= frag_epoch6 == 0;
                             applied.ip6 = ip6;
                             resolved_ip6 = ip6;
                             config_dirty = true;
@@ -743,13 +1139,17 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     Ok(None) => {
                         if applied.ip6 != [0u8; 16] {
                             println!("flowcone: WAN interface lost IPv6");
+                            flush_v6 = true;
+                            frag_epoch6 = frag_epoch6.wrapping_add(1);
+                            clear_frag6 |= frag_epoch6 == 0;
                             applied.ip6 = [0u8; 16];
                             resolved_ip6 = [0u8; 16];
                             config_dirty = true;
                         }
                     }
                     Err(e) => {
-                        if ip_cfg.verbose {
+                        retry_deadline = Some(Instant::now() + RETRY_INTERVAL);
+                        if config.verbose {
                             eprintln!(
                                 "flowcone: warning: transient netlink address query error: {:?}",
                                 e
@@ -759,11 +1159,60 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 }
             }
 
-            if config_dirty {
-                // Read the masquerade state once; the data plane and the
-                // firewall rules must make the same decision.
-                let is_v6_masq = firewall::is_ipv6_masq_enabled();
-                let effective_v6 = resolve_effective_v6(ip_cfg.enable_v6, resolved_ip6, is_v6_masq);
+            if force_new_attach {
+                rotated_on_probe = true;
+                let result = data_plane.attach(true, false);
+                if result.is_ok() {
+                    applied.ifindex = cur_ifindex;
+                    if notable {
+                        println!(
+                            "flowcone: TCX programs re-attached to {} (ifindex {})",
+                            config.iface, cur_ifindex
+                        );
+                    }
+                }
+                config_dirty |= applied.record_attachment_result(
+                    result.map_err(|e| AttachmentError::new(e, false)),
+                    &mut retry_deadline,
+                    || {
+                        if config.manage_nft {
+                            let _ = firewall_mgr.suspend_liveness(true, true);
+                            firewall_mgr.remove_rules(config.verbose);
+                        }
+                    },
+                    || session_mgr.disable_fail_open(),
+                );
+            }
+
+            if reattach && !rotated_on_probe {
+                rotated_on_probe = true;
+                let recovered = applied.record_attachment_result(
+                    data_plane.ensure_last(config.verbose),
+                    &mut retry_deadline,
+                    || {
+                        if config.manage_nft {
+                            let _ = firewall_mgr.suspend_liveness(true, true);
+                            firewall_mgr.remove_rules(config.verbose);
+                        }
+                    },
+                    || session_mgr.disable_fail_open(),
+                );
+                config_dirty |= recovered;
+            }
+
+            // Enable translation only when both dispatchers are attached.
+            if config_dirty && applied.attachments.available() {
+                let is_v6_masq =
+                    if config.enable_v6 && resolved_ip6 != [0u8; 16] && applied.l2_known {
+                        firewall::is_ipv6_masq_enabled(&config.iface)
+                    } else {
+                        false
+                    };
+                let effective_v6 = if applied.l2_known {
+                    resolve_effective_v6(config.enable_v6, resolved_ip6, is_v6_masq)
+                } else {
+                    0
+                };
 
                 if effective_v6 != applied.effective_v6 {
                     let desc = match effective_v6 {
@@ -775,32 +1224,29 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     println!("flowcone: IPv6 operational mode: {}", desc);
                 }
 
-                let active_v4 = ip_cfg.enable_v4 && resolved_ip4 != 0;
+                let active_v4 = config.enable_v4 && resolved_ip4 != 0 && applied.l2_known;
                 let shrinking =
                     (applied.v4_enabled && !active_v4) || (applied.effective_v6 > effective_v6);
                 let mut stage_ok = true;
                 let mut rules_staged = false;
+                let fw_cfg = firewall::FirewallConfig {
+                    iface: &config.iface,
+                    enable_v4: active_v4,
+                    enable_v6: effective_v6 != 0,
+                    is_v6_masq,
+                    mark: config.flowcone_mark,
+                    bypass_mask: config.bypass_mark_mask,
+                    bypass_val: config.bypass_mark_val,
+                    verbose: config.verbose,
+                };
 
-                // On a shrink, stage the stricter rules before disabling the
-                // data plane. On grow or SIGHUP, sync once after publishing.
-                if ip_cfg.manage_nft && shrinking {
-                    stage_ok = firewall::sync_fw4_rules(
-                        &ip_cfg.iface,
-                        ip_cfg.min_port,
-                        ip_cfg.max_port,
-                        active_v4,
-                        effective_v6 != 0,
-                        is_v6_masq,
-                        ip_cfg.flowcone_mark,
-                        ip_cfg.bypass_mark_mask,
-                        ip_cfg.bypass_mark_val,
-                        ip_cfg.verbose,
-                    );
+                if config.manage_nft && shrinking {
+                    stage_ok = firewall_mgr.sync_rules(&fw_cfg);
                     if !stage_ok {
                         eprintln!(
                             "flowcone: could not stage new firewall rules; keeping old data plane"
                         );
-                        RESYNC_REQUESTED.store(true, Ordering::Relaxed);
+                        retry_deadline = Some(Instant::now() + RETRY_INTERVAL);
                     } else {
                         rules_staged = true;
                     }
@@ -809,53 +1255,89 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 if stage_ok {
                     let g_cfg = GlobalConfig {
                         wan_ip4: resolved_ip4,
-                        bypass_mark_mask: ip_cfg.bypass_mark_mask,
-                        bypass_mark_val: ip_cfg.bypass_mark_val,
+                        bypass_mark_mask: config.bypass_mark_mask,
+                        bypass_mark_val: config.bypass_mark_val,
                         l2_len: applied.l2_len,
                         wan_ip6: resolved_ip6,
-                        min_port4: ip_cfg.min_port,
-                        max_port4: ip_cfg.max_port,
-                        min_port6: ip_cfg.min_port,
-                        max_port6: ip_cfg.max_port,
+                        min_port4: config.min_port,
+                        max_port4: config.max_port,
+                        min_port6: config.min_port,
+                        max_port6: config.max_port,
                         enabled_v4: if active_v4 { 1 } else { 0 },
                         enabled_v6: effective_v6,
-                        flowcone_mark: ip_cfg.flowcone_mark,
+                        flowcone_mark: config.flowcone_mark,
+                        frag_epoch4,
+                        frag_epoch6,
+                        timeout_sec: config.timeout_sec as u32,
                     };
-                    let set_ok = ip_session
-                        .lock()
-                        .map(|mut mgr| mgr.set_config(g_cfg))
-                        .unwrap_or(false);
+                    let had_v4_flush = flush_v4;
+                    let had_v6_flush = flush_v6;
+                    let guards_ready = !config.manage_nft
+                        || !(had_v4_flush || had_v6_flush)
+                        || firewall_mgr.suspend_liveness(had_v4_flush, had_v6_flush);
+                    let set_ok = guards_ready
+                        && session_mgr.apply_config(
+                            g_cfg,
+                            had_v4_flush,
+                            had_v6_flush,
+                            clear_frag4,
+                            clear_frag6,
+                        );
+                    if set_ok {
+                        flush_v4 = false;
+                        flush_v6 = false;
+                        clear_frag4 = false;
+                        clear_frag6 = false;
+                    }
+
                     if !set_ok {
                         eprintln!("flowcone: could not publish data-plane config");
-                        RESYNC_REQUESTED.store(true, Ordering::Relaxed);
-                    } else if ip_cfg.manage_nft {
-                        let sync_ok = rules_staged
-                            || firewall::sync_fw4_rules(
-                                &ip_cfg.iface,
-                                ip_cfg.min_port,
-                                ip_cfg.max_port,
-                                active_v4,
-                                effective_v6 != 0,
-                                is_v6_masq,
-                                ip_cfg.flowcone_mark,
-                                ip_cfg.bypass_mark_mask,
-                                ip_cfg.bypass_mark_val,
-                                ip_cfg.verbose,
-                            );
+                        retry_deadline = Some(Instant::now() + RETRY_INTERVAL);
+                    } else if config.manage_nft {
+                        let sync_ok = rules_staged || firewall_mgr.sync_rules(&fw_cfg);
                         if sync_ok {
+                            firewall_mgr.resume_liveness();
                             applied.v4_enabled = active_v4;
                             applied.effective_v6 = effective_v6;
                             applied.v6_masq = is_v6_masq;
-                            applied.liveness = firewall::liveness_supported();
-                            firewall::refresh_liveness(
-                                active_v4,
-                                effective_v6 != 0,
-                                is_v6_masq,
-                                ip_cfg.verbose,
-                            );
+                            applied.liveness =
+                                firewall_mgr.liveness_supported(active_v4, effective_v6 != 0);
+                            if applied.liveness {
+                                if !firewall_mgr.refresh_liveness(
+                                    active_v4,
+                                    effective_v6 != 0,
+                                    is_v6_masq,
+                                    config.verbose,
+                                ) {
+                                    retry_deadline = Some(Instant::now() + RETRY_INTERVAL);
+                                }
+                                last_liveness_refresh = Instant::now();
+                            }
                         } else {
-                            eprintln!("flowcone: firewall sync failed; will retry");
-                            RESYNC_REQUESTED.store(true, Ordering::Relaxed);
+                            eprintln!(
+                                "flowcone: firewall sync failed; rolling back un-synced families"
+                            );
+                            let keep_v4 = applied.v4_enabled && !had_v4_flush;
+                            let keep_v6 = if !had_v6_flush {
+                                applied.effective_v6
+                            } else {
+                                0
+                            };
+                            let mut rollback_cfg = g_cfg;
+                            rollback_cfg.enabled_v4 = if keep_v4 { 1 } else { 0 };
+                            rollback_cfg.enabled_v6 = keep_v6;
+                            if session_mgr.set_config(rollback_cfg) {
+                                applied.v4_enabled = keep_v4;
+                                applied.effective_v6 = keep_v6;
+                            } else {
+                                eprintln!(
+                                    "flowcone: rollback publication failed; retaining the published config and retrying firewall sync"
+                                );
+                                applied.v4_enabled = active_v4;
+                                applied.effective_v6 = effective_v6;
+                                applied.v6_masq = is_v6_masq;
+                            }
+                            retry_deadline = Some(Instant::now() + RETRY_INTERVAL);
                         }
                     } else {
                         applied.v4_enabled = active_v4;
@@ -865,147 +1347,58 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     }
                 }
             }
+        }
 
-            if reattach {
-                let mut attached = false;
-                if let Ok(mut dp) = ip_dp.lock() {
-                    let result = if force_new_attach {
-                        dp.attach(true, false)
-                    } else {
-                        dp.ensure_last(ip_cfg.verbose).map(|_| ())
-                    };
-                    match result {
-                        Ok(()) => attached = true,
-                        Err(e) => {
-                            if force_new_attach {
-                                eprintln!(
-                                    "flowcone: re-attach on {} failed: {}; fail-closed (remove nft exemption)",
-                                    ip_cfg.iface, e
-                                );
-                                if ip_cfg.manage_nft {
-                                    firewall::remove_rules(ip_cfg.verbose);
-                                }
-                                std::process::exit(1);
-                            } else {
-                                // A/B rotation attaches the new pair first.
-                                // On failure the old pair is still active, so
-                                // this is a safe no-op until the next check.
-                                eprintln!(
-                                    "flowcone: TCX tail rotation failed: {}; old links retained",
-                                    e
-                                );
-                            }
-                        }
+        if reattach_due && !rotated_on_probe {
+            last_attach_check = Instant::now();
+            let recovered = applied.record_attachment_result(
+                data_plane.ensure_last(config.verbose),
+                &mut retry_deadline,
+                || {
+                    if config.manage_nft {
+                        let _ = firewall_mgr.suspend_liveness(true, true);
+                        firewall_mgr.remove_rules(config.verbose);
                     }
-                }
-                if attached {
-                    applied.ifindex = cur_ifindex;
-                    if notable {
-                        println!(
-                            "flowcone: TCX programs re-attached to {} (ifindex {})",
-                            ip_cfg.iface, cur_ifindex
-                        );
-                    } else if ip_cfg.verbose {
-                        println!(
-                            "flowcone: TCX tail verified on {} (ifindex {})",
-                            ip_cfg.iface, cur_ifindex
-                        );
-                    }
-                }
-            }
-
-            if last_reserve_scan.elapsed() >= Duration::from_secs(30) {
-                if let Ok(mut mgr) = ip_session.lock() {
-                    mgr.reserve_local_ports();
-                }
-                last_reserve_scan = Instant::now();
-            }
-
-            if ip_cfg.manage_nft && applied.liveness {
-                let _ = firewall::refresh_liveness(
-                    applied.v4_enabled,
-                    applied.effective_v6 != 0,
-                    applied.v6_masq,
-                    ip_cfg.verbose,
-                );
-            }
-
-            let sleep_dur = if ip_cfg.manage_nft && applied.liveness {
-                Duration::from_secs(5)
-            } else {
-                Duration::from_secs(if resolved_ip4 != 0 { 5 } else { 1 })
-            };
-            match monitor {
-                Some(ref monitor) => {
-                    monitor.wait(wake_read_end.as_fd(), sleep_dur);
-                    // Drain the wake pipe (non blocking).
-                    let mut buf = [0u8; 32];
-                    while let Ok(n) = rustix::io::read(&wake_read_end, &mut buf) {
-                        if n == 0 {
-                            break;
-                        }
-                    }
-                }
-                None => {
-                    if !ip_notifier.wait_timeout(sleep_dur) {
-                        break;
-                    }
-                }
-            }
-            if !RUNNING.load(Ordering::Relaxed) {
-                break;
+                },
+                || session_mgr.disable_fail_open(),
+            );
+            // Republish configuration after dispatcher recovery.
+            if recovered {
+                retry_deadline = Some(Instant::now());
             }
         }
-    });
 
-    let gc_session = Arc::clone(&session_mgr);
-    let timeout_ns = config.timeout_sec.saturating_mul(1_000_000_000);
-    let verbose = config.verbose;
-    let gc_notifier = Arc::clone(&notifier);
-    let gc_interval = Duration::from_secs(config.gc_interval_sec.max(1));
-
-    let gc_thread = thread::spawn(move || {
-        while gc_notifier.wait_timeout(gc_interval) {
-            let now = get_monotonic_coarse_ns();
-            if let Ok(mut mgr) = gc_session.lock() {
-                let (v4_swept, v6_swept) = mgr.gc_tick(now, timeout_ns);
-                if verbose && (v4_swept > 0 || v6_swept > 0) {
-                    println!(
-                        "flowcone: swept {} v4 and {} v6 expired sessions",
-                        v4_swept, v6_swept
-                    );
+        if config.manage_nft
+            && applied.liveness_active()
+            && (last_liveness_refresh.elapsed() >= LIVENESS_REFRESH_INTERVAL
+                || (reserve_due
+                    && last_liveness_refresh.elapsed() + PERIODIC_COALESCE_SLACK
+                        >= LIVENESS_REFRESH_INTERVAL))
+        {
+            if !firewall_mgr.refresh_liveness(
+                applied.v4_enabled,
+                applied.effective_v6 != 0,
+                applied.v6_masq,
+                config.verbose,
+            ) {
+                if config.verbose {
+                    eprintln!("flowcone: liveness refresh failed; scheduling resync");
                 }
+                retry_deadline = Some(Instant::now() + RETRY_INTERVAL);
             }
-        }
-    });
-
-    let mut sig_buf = [0u8; 1];
-    while RUNNING.load(Ordering::SeqCst) {
-        match rustix::io::read(&sig_read_end, &mut sig_buf) {
-            Ok(_) => break,
-            Err(rustix::io::Errno::INTR) => {
-                if !RUNNING.load(Ordering::SeqCst) {
-                    break;
-                }
-            }
-            Err(_) => break,
+            last_liveness_refresh = Instant::now();
         }
     }
 
     println!("flowcone: stopping");
-    notifier.notify_shutdown();
-
     if config.manage_nft {
-        firewall::remove_rules(config.verbose);
+        firewall_mgr.remove_rules(config.verbose);
     }
-
-    if let Ok(mut mgr) = session_mgr.lock() {
-        mgr.disable_fail_open();
+    session_mgr.disable_fail_open();
+    data_plane.detach();
+    if config.verbose {
+        println!("flowcone: detached TCX classifiers");
     }
-
-    let _ = ip_thread.join();
-    let _ = gc_thread.join();
-
     println!("flowcone: stopped");
     Ok(())
 }
@@ -1022,18 +1415,20 @@ mod tests {
         ];
         let zero_ip = [0u8; 16];
 
-        // Disabled by config (false)
         assert_eq!(resolve_effective_v6(false, dummy_ip, false), 0);
         assert_eq!(resolve_effective_v6(false, dummy_ip, true), 0);
 
-        // Enabled (true), but no WAN IPv6 address available
         assert_eq!(resolve_effective_v6(true, zero_ip, false), 0);
         assert_eq!(resolve_effective_v6(true, zero_ip, true), 0);
 
-        // Enabled (true), Auto-adaptive mode:
-        // Without masquerade in nftables -> Mode 1 (ULA NAT66 + Native GUA direct wire-speed)
         assert_eq!(resolve_effective_v6(true, dummy_ip, false), 1);
-        // With masquerade in nftables -> Mode 2 (Full NAT66)
         assert_eq!(resolve_effective_v6(true, dummy_ip, true), 2);
+    }
+
+    #[test]
+    fn test_ebpf_bytes_elf_and_alignment() {
+        assert!(EBPF_BYTES.len() > 64);
+        assert_eq!(&EBPF_BYTES[0..4], b"\x7fELF");
+        assert_eq!((EBPF_BYTES.as_ptr() as usize) % 4, 0);
     }
 }

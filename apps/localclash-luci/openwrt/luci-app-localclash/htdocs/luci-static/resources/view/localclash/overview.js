@@ -3,7 +3,7 @@
 'require rpc';
 'require ui';
 'require localclash.style as localclashStyle';
-'require fs';
+'require localclash.task-logs as taskLogs';
 'require localclash.dashboard as dashboardAccess';
 'require localclash.takeover-issue-report as takeoverIssueReport';
 
@@ -16,13 +16,16 @@ var callStatus = rpc.declare({
 var callTakeoverStatus = rpc.declare({
 	object: 'localclash',
 	method: 'takeover_status',
+	params: [ 'probe_dns' ],
+	nobatch: true,
+	reject: true,
 	expect: { '': {} }
 });
 
 var callTakeoverLogs = rpc.declare({
 	object: 'localclash',
 	method: 'takeover_logs',
-	expect: { '': {} }
+	reject: true
 });
 
 var callBootstrapDefault = rpc.declare({
@@ -32,15 +35,10 @@ var callBootstrapDefault = rpc.declare({
 	expect: { '': {} }
 });
 
-var callBootstrapLogs = rpc.declare({
-	object: 'localclash',
-	method: 'bootstrap_logs',
-	expect: { '': {} }
-});
-
 var callBootstrapTaskStatus = rpc.declare({
 	object: 'localclash',
 	method: 'task_status',
+	reject: true,
 	expect: { '': {} }
 });
 
@@ -112,28 +110,33 @@ var callBootRestoreDisable = rpc.declare({
 	expect: { '': {} }
 });
 
-var callCoreUpdateCheck = rpc.declare({
+var callUpdateChecksStart = rpc.declare({
 	object: 'localclash',
-	method: 'core_update_check',
+	method: 'update_checks_start',
+	nobatch: true,
+	reject: true,
 	expect: { '': {} }
 });
 
-var callLuciUpdateCheck = rpc.declare({
+var callUpdateChecksStatus = rpc.declare({
 	object: 'localclash',
-	method: 'luci_update_check',
+	method: 'update_checks_status',
+	params: [ 'run_id' ],
+	nobatch: true,
+	reject: true,
 	expect: { '': {} }
 });
 
 var callMcpHelp = rpc.declare({
 	object: 'localclash',
 	method: 'mcp_help',
+	reject: true,
 	expect: { '': {} }
 });
 
 var lastOverviewStatusData = null;
 var oneClickUpdatePreferencesData = null;
 var dashboardURL = null;
-var DASHBOARD_CONFIG_PATH = '/root/localclash/.runtime/mihomo/config.yaml';
 
 function statusText(value) {
 	if (value === null || value === undefined || value === '')
@@ -170,21 +173,6 @@ function setText(id, text) {
 
 	if (node)
 		node.textContent = statusText(text);
-}
-
-function deferAfterPaint(fn, delay) {
-	var run = function() {
-		window.setTimeout(fn, delay || 0);
-	};
-
-	if (window.requestAnimationFrame) {
-		window.requestAnimationFrame(function() {
-			window.requestAnimationFrame(run);
-		});
-	}
-	else {
-		window.setTimeout(run, delay || 0);
-	}
 }
 
 function section(title, body, extraClass) {
@@ -244,13 +232,6 @@ function showResult(title, result, options) {
 
 function showError(err) {
 	ui.addNotification(null, E('p', {}, [ err.message || String(err) ]), 'danger');
-}
-
-function formatLogLines(lines) {
-	if (!lines || !lines.length)
-		return _('等待任务输出…');
-
-	return lines.join('\n');
 }
 
 function formatText(text) {
@@ -372,14 +353,44 @@ function showTaskModal(title, cancellable, options) {
 		}
 	}, [ _('关闭') ]);
 
-	ui.showModal(title, [
-		statusLine,
-		logOutput,
-		resultOutput,
-		E('div', { 'class': 'right' }, [ copyButton, cancelButton, closeButton ])
-	]);
+	var minimize = options && options.oneClickUpdate ? E('button', {
+		'type': 'button',
+		'class': 'btn',
+		'click': hide
+	}, [ _('最小化') ]) : null;
+	var actions = [ copyButton, cancelButton ];
+	if (minimize)
+		actions.unshift(minimize);
+	actions.push(closeButton);
+	var visible = false;
+	var content = [ statusLine, logOutput, resultOutput, E('div', { 'class': 'right' }, actions) ];
+
+	function show() {
+		ui.showModal(title, content);
+		visible = true;
+	}
+
+	function isVisible() {
+		return visible && statusLine.isConnected;
+	}
+
+	function hide() {
+		if (isVisible())
+			ui.hideModal();
+		visible = false;
+	}
+
+	if (!(options && options.initiallyMinimized))
+		show();
 
 	return {
+		show: show,
+		isVisible: isVisible,
+		minimize: hide,
+		finish: function() {
+			if (minimize)
+				minimize.remove();
+		},
 		logOutput: logOutput,
 		statusLine: statusLine,
 		resultOutput: resultOutput,
@@ -394,28 +405,49 @@ function trackTask(title, startPromise, options) {
 	var startedAt = options.startedAt ? options.startedAt * 1000 : Date.now();
 	var modal = showTaskModal(title, options.cancellable !== false, options);
 	var taskId = options.task && options.task.task_id;
-	var timer;
+	var logs;
+	var trackingError = null;
+	var lastPhase = options.task && options.task.update_phase;
 
-	function updateLogs() {
-		return callBootstrapLogs().then(function(result) {
-			var elapsed = Math.max(0, Math.round((Date.now() - startedAt) / 1000));
-			var lines = (result && result.logs) || [];
-			modal.statusLine.textContent = options.resume ? formatText(_('正在恢复任务进度，已等待 %s 秒。'), elapsed) : formatText(_('任务执行中，已等待 %s 秒。'), elapsed);
-			modal.logOutput.textContent = formatLogLines(lines);
-			modal.logOutput.scrollTop = modal.logOutput.scrollHeight;
-		}).catch(function(err) {
-			if (transientTaskRpcError(err)) {
-				modal.statusLine.textContent = _('暂时无法连接路由器或会话已过期；请等待连接恢复，或重新登录查看后台任务。');
+	if (options.oneClickUpdate) {
+		modal.reopen = function() {
+			if (modal.isVisible())
 				return;
-			}
-			modal.statusLine.textContent = formatText(_('无法读取任务输出：%s'), err.message || String(err));
-		});
+			modal.logOutput.textContent = _('正在读取最新任务日志…');
+			modal.show();
+			showProgress();
+			if (logs)
+				logs.refresh();
+		};
+		oneClickUpdateModal = modal;
+		updateOneClickUpdateButton(options.task || { task: 'one_click_update', running: true });
+	}
+
+	function showProgress() {
+		var elapsed = Math.max(0, Math.round((Date.now() - startedAt) / 1000));
+		modal.statusLine.textContent = formatText(_('任务已执行 %s 秒。'), elapsed);
+	}
+
+	function showLogError(err) {
+		modal.statusLine.textContent = transientTaskRpcError(err)
+			? _('暂时无法连接路由器或会话已过期；请等待连接恢复，或重新登录查看后台任务。')
+			: formatText(_('无法读取任务输出：%s'), err.message || String(err));
 	}
 
 	function waitForTaskCompletion() {
 		return callBootstrapTaskStatus().then(function(task) {
+			if (options.oneClickUpdate && (!task || task.task !== 'one_click_update'))
+				throw new Error(_('任务记录已变化，请查看最近任务结果。'));
 			if (taskId && (!task || task.task_id !== taskId))
 				throw new Error(_('任务记录已变化，请查看最近任务结果并核对运行时状态。'));
+			if (task && task.started_at > 0)
+				startedAt = task.started_at * 1000;
+			if (options.oneClickUpdate) {
+				if (task.running && task.update_phase && !lastPhase)
+					modal.minimize();
+				lastPhase = task.update_phase || lastPhase;
+				updateOneClickUpdateButton(Object.assign({}, task, { update_phase: lastPhase }));
+			}
 			if (task && task.cancellable === false)
 				modal.cancelButton.style.display = 'none';
 			if (task && task.done)
@@ -434,22 +466,20 @@ function trackTask(title, startPromise, options) {
 	}
 
 	return Promise.resolve(startPromise).then(function(result) {
+		if (options.oneClickUpdate && result && result.started === false && !options.resume)
+			throw new Error(result.summary || _('另一个任务正在执行。'));
 		if (result && result.task_id)
 			taskId = result.task_id;
 		if (result && result.cancellable === false)
 			modal.cancelButton.style.display = 'none';
-		var completion = (result && (result.started || result.running)) ? waitForTaskCompletion() : Promise.resolve(result);
-
-		timer = window.setInterval(updateLogs, 1000);
-		return updateLogs().then(function() {
-			return completion;
-		});
+		logs = taskLogs.monitor(modal.logOutput, showProgress, showLogError, options.oneClickUpdate ? modal.isVisible : null);
+		if (result && (result.started || result.running)) {
+			logs.start();
+			return waitForTaskCompletion();
+		}
+		return result;
 	}).then(function(finalResult) {
-		window.clearInterval(timer);
-		return updateLogs().then(function() {
-			return finalResult;
-		});
-	}).then(function(finalResult) {
+		var finalLogs = logs.finish();
 		if (finalResult && finalResult.ok === false)
 			modal.statusLine.textContent = formatText(_('任务失败：%s'), finalResult.message || finalResult.code || _('未知错误'));
 		else {
@@ -458,38 +488,50 @@ function trackTask(title, startPromise, options) {
 		}
 		modal.cancelButton.disabled = true;
 		modal.resultOutput.textContent = JSON.stringify(finalResult, null, 2);
+		return finalLogs;
 	}).catch(function(err) {
-		window.clearInterval(timer);
-		if (!timer)
+		var finalLogs = logs && logs.finish();
+		trackingError = err;
+		if (!logs)
 			modal.logOutput.textContent = _('任务未启动。');
 
-		return (timer ? updateLogs() : Promise.resolve()).then(function() {
-			modal.statusLine.textContent = formatText(_('任务失败：%s'), err.message || String(err));
-			modal.resultOutput.textContent = JSON.stringify({ ok: false, message: err.message || String(err) }, null, 2);
-			modal.cancelButton.disabled = true;
-		});
+		modal.statusLine.textContent = formatText(_('任务失败：%s'), err.message || String(err));
+		modal.resultOutput.textContent = JSON.stringify({ ok: false, message: err.message || String(err) }, null, 2);
+		modal.cancelButton.disabled = true;
+		return finalLogs;
+	}).finally(function() {
+		if (options.oneClickUpdate) {
+			modal.finish();
+			if (oneClickUpdateModal !== modal)
+				return;
+			oneClickUpdateModal = null;
+			refreshOverviewStatus().catch(showError);
+			if (trackingError && !modal.isVisible())
+				ui.addNotification(null, E('p', {}, modal.statusLine.textContent), 'error');
+		}
 	});
 }
 
 var taskResumeChecked = false;
+var oneClickUpdateModal = null;
 
-function resumeTaskIfNeeded() {
-	if (taskResumeChecked)
+function resumeTaskIfNeeded(task) {
+	if (oneClickUpdateModal || !task || !task.task || task.task === 'pool_capability' || task.running !== true)
+		return Promise.resolve();
+	if (taskResumeChecked && task.task !== 'one_click_update')
 		return Promise.resolve();
 	taskResumeChecked = true;
 
-	return callBootstrapTaskStatus().then(function(task) {
-		if (!task || !task.task)
-			return null;
-		if (task.running === true)
-			return trackTask(taskLabel(task), Promise.resolve({ started: true }), {
-				resume: true,
-				task: task,
-				startedAt: task.started_at || 0,
-				cancellable: task.cancellable !== false
-			});
-		return null;
-	}).catch(function() {
+	return trackTask(taskLabel(task), Promise.resolve({ started: true }), {
+		resume: true,
+		oneClickUpdate: task.task === 'one_click_update',
+		initiallyMinimized: task.task === 'one_click_update',
+		task: task,
+		startedAt: task.started_at || 0,
+		cancellable: task.cancellable !== false
+	}).then(function() {
+		return callBootstrapTaskStatus();
+	}).then(updateOneClickUpdateButton).catch(function() {
 		return null;
 	});
 }
@@ -520,14 +562,31 @@ function liveTaskButton(label, handler, extraClass, options) {
 	}, [ label ]);
 }
 
-function recentTaskButton() {
-	return liveTaskButton(_('查看最近任务'), function() {
-		return callBootstrapTaskStatus().then(function(task) {
-			if (!task || !task.task)
-				return { ok: false, message: _('暂无任务记录。') };
-			return task.done ? task.result : task;
-		});
-	}, null, { cancellable: false });
+function recentTaskButton(label, extraClass) {
+	label = label || _('查看最近任务');
+	return E('button', {
+		'type': 'button',
+		'class': 'btn cbi-button localclash-button ' + (extraClass || ''),
+		'click': function(ev) {
+			var button = ev.currentTarget;
+			if (oneClickUpdateModal)
+				return oneClickUpdateModal.reopen();
+			if (button.disabled)
+				return;
+			button.disabled = true;
+			return callBootstrapTaskStatus().then(function(task) {
+				// Overview status can attach the live update while this read is pending.
+				if (oneClickUpdateModal)
+					return oneClickUpdateModal.reopen();
+				if (!task || !task.task)
+					return trackTask(label, { ok: false, message: _('暂无任务记录。') }, { cancellable: false });
+				return trackTask(taskLabel(task), task.done ? task.result : task, {
+					task: task, startedAt: task.started_at, cancellable: false,
+					oneClickUpdate: task.running === true && task.task === 'one_click_update'
+				});
+			}).catch(function(err) { showError(err); }).finally(function() { button.disabled = false; });
+		}
+	}, [ label ]);
 }
 
 function commandButton(label, handler, extraClass, options) {
@@ -609,12 +668,6 @@ function linkButton(label, href, extraClass) {
 			window.location.href = href;
 		}
 	}, [ label ]);
-}
-
-function loadDashboardURL() {
-	return fs.read(DASHBOARD_CONFIG_PATH).then(function(config) {
-		return dashboardAccess.buildURL(config, window.location);
-	});
 }
 
 function dashboardLink(extraClass) {
@@ -935,7 +988,7 @@ function takeoverSummaryActions(takeover) {
 
 	if (takeoverInterrupted(takeover))
 		actions.push(commandButton(_('应用接管'), callTakeoverApply, 'cbi-button-apply'));
-	actions.push(commandButton(_('查看接管日志'), callTakeoverLogs, null, { keepOpen: true, copyResult: true, privacyConfirm: true }));
+	actions.push(takeoverIssueReportButton());
 	return actions;
 }
 
@@ -947,56 +1000,35 @@ function bootRestoreSummary(bootRestore) {
 	return _('未启用');
 }
 
-function refreshTakeoverStatus() {
-	return callTakeoverStatus().then(function(takeover) {
-		var text = takeoverState(takeover);
-		var cell = document.getElementById('localclash-overview-takeover-status');
-		var hero = document.getElementById('localclash-overview-takeover-hero');
-
-		if (cell)
-			cell.textContent = text;
-		if (hero)
-			hero.textContent = text;
-		replaceContent('localclash-overview-takeover-actions', takeoverSummaryActions(takeover));
-		updateStatePanelTakeoverAppearance(text, false);
-	}).catch(function(err) {
-		var text = takeoverFailureText(err);
-		var cell = document.getElementById('localclash-overview-takeover-status');
-		var hero = document.getElementById('localclash-overview-takeover-hero');
-
-		if (cell)
-			cell.textContent = text;
-		if (hero)
-			hero.textContent = text;
-		replaceContent('localclash-overview-takeover-actions', takeoverSummaryActions(null));
-		updateStatePanelTakeoverAppearance(text, true);
+function refreshTakeoverStatus(data, task, state) {
+	return callTakeoverStatus(runtimeRunning(productStatus(data))).catch(function(err) {
+		return { ok: false, code: err.code, message: err.message || String(err) };
+	}).then(function(takeover) {
+		if (state.id === 'running')
+			replaceContent('localclash-overview-state', statePanel(state, takeover));
+		replaceContent('localclash-overview-summary-body', summaryTable(data, takeover, task, state));
 	});
 }
 
-function updateStatePanelTakeoverAppearance(text, failed) {
-	var panel = document.getElementById('localclash-state-panel');
-	var badge;
-	var tableLabel = document.getElementById('localclash-overview-takeover-status');
-	var tableBadge = tableLabel ? tableLabel.parentNode : null;
-	var tone;
+function takeoverTone(takeover) {
+	if (takeover && takeover.pending === true)
+		return 'info';
+	if (takeover && takeover.ok === false)
+		return 'danger';
+	return takeoverState(takeover) === _('已生效') ? 'success' : 'warning';
+}
 
-	if (!panel)
-		return;
+function runtimeWarning(takeover) {
+	var status = takeover && takeover.ok === true && takeover.status;
+	var dns = status && status.dns;
 
-	badge = panel.querySelector('.localclash-status-badge');
-	tone = failed ? 'danger' : (text === _('已生效') ? 'success' : 'warning');
-	[ 'success', 'warning', 'danger', 'info', 'neutral' ].forEach(function(name) {
-		panel.classList.remove('localclash-state-panel-' + name);
-		if (badge)
-			badge.classList.remove('localclash-status-' + name);
-		if (tableBadge)
-			tableBadge.classList.remove('localclash-status-' + name);
-	});
-	panel.classList.add('localclash-state-panel-' + tone);
-	if (badge)
-		badge.classList.add('localclash-status-' + tone);
-	if (tableBadge)
-		tableBadge.classList.add('localclash-status-' + tone);
+	if (!status || status.runtime_running !== true)
+		return '';
+	if (dns && dns.lease_active === true && dns.path === 'mihomo' && dns.probe && dns.probe.state === 'failed')
+		return _('DNS 仍由 Mihomo 接管，本次 DNS 查询失败。');
+	if (status.controller_ready === false)
+		return _('Mihomo 进程仍在运行，控制器未响应。');
+	return '';
 }
 
 function statusFailureMessage(data) {
@@ -1024,6 +1056,12 @@ function refreshOverviewStatus() {
 		}),
 		callBootstrapTaskStatus().catch(function(err) {
 			return { ok: false, running: false, done: false, message: err.message || String(err) };
+		}).then(function(task) {
+			if (!oneClickUpdateModal) {
+				updateOneClickUpdateButton(task);
+				resumeTaskIfNeeded(task);
+			}
+			return task;
 		})
 	]).then(function(results) {
 		var data = results[0] || {};
@@ -1041,14 +1079,15 @@ function refreshOverviewStatus() {
 			state = classify(data, takeover, task);
 		}
 
-		replaceContent('localclash-overview-state', statePanel(state));
+		replaceContent('localclash-overview-state', statePanel(state, takeover));
 		replaceContent('localclash-overview-actions', primaryActions(state));
 		updateBootstrapStartButton();
 		lastOverviewStatusData = data.ok === false ? null : data;
 		replaceContent('localclash-overview-summary-body', data.ok === false ? summaryErrorTable(statusFailureMessage(data)) : summaryTable(data, takeover, task, state));
-		return refreshTakeoverStatus().then(function() {
-			return refreshOneClickUpdateCheck(lastOverviewStatusData, task);
-		});
+		return Promise.all([
+			data.ok === false ? null : refreshTakeoverStatus(data, task, state),
+			refreshOneClickUpdateCheck(lastOverviewStatusData, !!oneClickUpdateModal || (task.running && task.task === 'one_click_update'))
+		]);
 	});
 }
 
@@ -1117,11 +1156,11 @@ function classify(data, takeover, task) {
 	};
 }
 
-function stateTone(state) {
+function stateTone(state, takeover, warning) {
 	if (!state)
 		return 'neutral';
 	if (state.id === 'running')
-		return 'success';
+		return warning ? 'warning' : takeoverTone(takeover);
 	if (state.id === 'status_failed')
 		return 'danger';
 	if (state.id === 'task_running' || state.id === 'loading')
@@ -1155,44 +1194,45 @@ function statePanelActions(state) {
 		return [ liveTaskButton(_('启动并接管'), callRuntimeStartTakeover, 'cbi-button-apply') ];
 
 	if (state.id === 'task_running')
-		return [ liveTaskButton(_('查看任务输出'), function() {
-			return { ok: true, started: true, running: true };
-		}, 'cbi-button-apply', { cancellable: false }) ];
+		return [ recentTaskButton(_('查看任务输出'), 'cbi-button-apply') ];
 
 	if (state.id === 'status_failed')
 		return [
-			commandButton(_('查看日志'), callBootstrapLogs, 'cbi-button-apply', { keepOpen: true }),
+			commandButton(_('查看日志'), taskLogs.read, 'cbi-button-apply', { keepOpen: true }),
 			linkButton(_('进入进阶'), L.url('admin/services/localclash/advanced'))
 		];
 
 	return [];
 }
 
-function statePanel(state) {
+function statePanel(state, takeover) {
 	var message;
+	var running = state && state.id === 'running';
+	var warning = running && runtimeWarning(takeover);
+	var tone = stateTone(state, takeover, warning);
+	var title = warning ? _('运行中 · 不稳定') : (state && state.title ? state.title : _('状态未知'));
 	var actions = statePanelActions(state);
+	var copy;
 	var children;
 
-	if (state && state.id === 'running') {
+	if (running) {
 		message = E('p', { 'class': 'localclash-state-message' }, [
 			_('Mihomo 运行时正在运行，网络接管：'),
-			E('span', { 'id': 'localclash-overview-takeover-hero' }, [ _('检查中…') ])
+			takeoverState(takeover)
 		]);
 	}
 	else {
 		message = E('p', { 'class': 'localclash-state-message' }, [ state && state.message ? state.message : '-' ]);
 	}
 
-	children = [
-		E('div', { 'class': 'localclash-state-copy' }, [
-			statusBadge(state && state.title ? state.title : _('状态未知'), stateTone(state)),
-			message
-		])
-	];
+	copy = [ statusBadge(title, tone), message ];
+	if (warning)
+		copy.push(E('p', { 'class': 'localclash-state-message', 'role': 'status' }, [ warning ]));
+	children = [ E('div', { 'class': 'localclash-state-copy' }, copy) ];
 	if (actions.length)
 		children.push(E('div', { 'class': 'localclash-state-actions' }, actions));
 
-	return E('div', { 'id': 'localclash-state-panel', 'class': 'localclash-state-panel localclash-state-panel-' + stateTone(state) }, children);
+	return E('div', { 'id': 'localclash-state-panel', 'class': 'localclash-state-panel localclash-state-panel-' + tone }, children);
 }
 
 function primaryActions(state) {
@@ -1200,7 +1240,7 @@ function primaryActions(state) {
 		return [
 			bootstrapSetupPanel(false),
 			actionRow([
-				commandButton(_('查看日志'), callBootstrapLogs, null, { keepOpen: true })
+				commandButton(_('查看日志'), taskLogs.read, null, { keepOpen: true })
 			])
 		];
 	}
@@ -1212,11 +1252,11 @@ function primaryActions(state) {
 	return [];
 }
 
-function mihomoSummary(data, status) {
+function mihomoSummary(data, status, warning) {
 	var core = data.core || {};
 
 	if (runtimeRunning(status))
-		return _('运行中');
+		return warning ? _('运行中 · 不稳定') : _('运行中');
 	if (!core.installed)
 		return _('缺失');
 	if (componentInstalled(status, [ 'mihomo' ]))
@@ -1264,7 +1304,7 @@ function oneClickUpdateHandler() {
 }
 
 function oneClickUpdateButton() {
-	var button = liveTaskButton(_('一键更新'), oneClickUpdateHandler, 'cbi-button-apply');
+	var button = liveTaskButton(_('一键更新'), oneClickUpdateHandler, 'cbi-button-apply', { oneClickUpdate: true });
 	button.id = 'localclash-one-click-update-button';
 	button.disabled = true;
 	return button;
@@ -1301,7 +1341,7 @@ function preserveCustomSitesIndicator() {
 		}),
 		E('span', { 'class': 'localclash-inline-check-title' }, [ _('保留用戶自訂網站列表') ]),
 		E('span', { 'class': 'localclash-inline-check-help' }, [
-			_('固定保留“自訂代理網站”和“自訂直連網站”，不受默认策略同步影响。')
+			_('固定保留自定义代理、直连和禁止访问网站列表，不受默认策略同步影响。')
 		])
 	]);
 }
@@ -1314,8 +1354,19 @@ function oneClickUpdateSection() {
 				E('span', { 'id': 'localclash-current-versions' }, [ _('正在读取当前版本…') ]),
 				E('span', { 'id': 'localclash-one-click-update-status', 'class': 'localclash-muted' }, [ _('正在检查更新…') ])
 			]),
-			oneClickUpdateButton()
+			oneClickUpdateButton(),
+			E('button', {
+				'id': 'localclash-one-click-update-progress',
+				'type': 'button',
+				'class': 'btn cbi-button localclash-button',
+				'style': 'display:none',
+				'click': function() {
+					if (oneClickUpdateModal)
+						oneClickUpdateModal.reopen();
+				}
+			}, [ _('查看进度') ])
 		]),
+		E('p', { 'id': 'localclash-update-task-status', 'role': 'status', 'style': 'display:none' }),
 		E('details', { 'class': 'localclash-inline-details' }, [
 			E('summary', {}, [ _('更新范围与策略选项') ]),
 			E('div', { 'class': 'localclash-details-body' }, [
@@ -1357,70 +1408,99 @@ function updateCheckLabel(name, check) {
 	return formatText(_('%s：有可用更新'), name);
 }
 
-function oneClickUpdateSummary(luciCheck, coreCheck) {
-	var updates = [];
-	var failures = [];
+function updateCheckStatus(name, check) {
+	if (check.ok === true && check.update_available === true)
+		return updateCheckLabel(name, check);
+	if (check.ok === true && check.update_available === false)
+		return formatText(_('%s已是最新'), name);
 
-	if (luciCheck && luciCheck.update_available === true)
-		updates.push(updateCheckLabel(_('LuCI 界面'), luciCheck));
-	if (coreCheck && coreCheck.update_available === true)
-		updates.push(updateCheckLabel(_('localClash 核心'), coreCheck));
-
-	if (luciCheck && luciCheck.ok === false)
-		failures.push(formatText(_('LuCI 界面检查失败：%s'), luciCheck.message || luciCheck.code || _('未知错误')));
-	if (coreCheck && coreCheck.ok === false)
-		failures.push(formatText(_('localClash 核心检查失败：%s'), coreCheck.message || coreCheck.code || _('未知错误')));
-
-	if (updates.length > 0 && failures.length > 0)
-		return updates.concat(failures).join('；');
-	if (updates.length > 0)
-		return updates.join('；');
-	if (failures.length > 0)
-		return failures.join('；');
-	if (luciCheck && coreCheck)
-		return _('LuCI 界面和 localClash 核心已是最新');
-	return _('正在检查更新…');
+	return formatText(_('%s检查失败：%s'), name, check.message || check.code || _('未收到有效的版本信息'));
 }
 
-function applyOneClickUpdateCheck(luciCheck, coreCheck, task) {
-	var status = document.getElementById('localclash-one-click-update-status');
+function updateOneClickUpdateButton(task) {
 	var button = document.getElementById('localclash-one-click-update-button');
-	var enabled = !(task && task.running === true);
+	var progress = document.getElementById('localclash-one-click-update-progress');
+	var status = document.getElementById('localclash-update-task-status');
+	var update = task && task.task === 'one_click_update';
+	var running = update && task.running === true;
 
-	if (status)
-		status.textContent = oneClickUpdateSummary(luciCheck, coreCheck);
-	if (button)
-		button.disabled = !enabled;
+	if (progress && button) {
+		progress.style.display = running ? '' : 'none';
+		button.style.display = running ? 'none' : '';
+	}
+	if (status) {
+		var message = '';
+		if (running) {
+			message = task.update_phase ? _('必要材料已经准备就绪，进入后台继续完成自动化更新任务。') : _('后台更新中 · 正在下载和准备更新材料。');
+			if (task.update_phase === 'pools')
+				message += _(' 正在准备线路池。');
+			if (task.update_phase === 'validating')
+				message += _(' 正在验证配置。');
+			if (task.update_phase === 'applying')
+				message += _(' 正在应用更新。');
+		} else if (update && task.done) {
+			var result = task.result || {};
+			message = result.ok === true ? (result.summary || _('更新完成。')) :
+				formatText(_('更新失败：%s'), result.message || result.code || _('请查看最近任务日志。'));
+		}
+		status.textContent = message;
+		status.style.display = message ? '' : 'none';
+	}
+
+	if (button && button.getAttribute('aria-busy') !== 'true')
+		button.disabled = !!(task && task.running === true);
 }
 
-function refreshOneClickUpdateCheck(data, task) {
+function refreshOneClickUpdateCheck(data, updating) {
 	var versions = document.getElementById('localclash-current-versions');
 	var status = document.getElementById('localclash-one-click-update-status');
-	var button = document.getElementById('localclash-one-click-update-button');
+	var names = [ _('LuCI 界面'), _('localClash 核心') ];
+	var labels = names.map(function(name) { return formatText(_('%s：正在检查…'), name); });
 
 	if (!status)
 		return Promise.resolve();
 	if (versions)
 		versions.textContent = currentVersionsSummary(data);
+	if (updating) {
+		status.textContent = _('更新完成后检查版本。');
+		return Promise.resolve();
+	}
 	if (!data) {
-		applyOneClickUpdateCheck({ ok: false, message: _('状态数据未加载') }, null);
+		status.textContent = _('状态数据未加载');
 		return Promise.resolve();
 	}
 
-	if (button)
-		button.disabled = true;
-	status.textContent = _('正在检查更新…');
-
-	return Promise.all([
-		callLuciUpdateCheck().catch(function(err) {
-			return { ok: false, message: err.message || String(err) };
-		}),
-		callCoreUpdateCheck().catch(function(err) {
-			return { ok: false, message: err.message || String(err) };
-		})
-	]).then(function(results) {
-		applyOneClickUpdateCheck(results[0] || {}, results[1] || {}, task);
-	});
+	status.textContent = labels.join('；');
+	function showError(err) {
+		var message = err.message || err.code || _('未收到有效的版本信息');
+		labels = labels.map(function(label, index) {
+			return results[index] ? label : updateCheckStatus(names[index], { message: message });
+		});
+		status.textContent = labels.join('；');
+	}
+	function poll(runId) {
+		if (!status.isConnected)
+			return Promise.resolve();
+		return callUpdateChecksStatus(runId).then(function(snapshot) {
+			if (!snapshot || snapshot.ok !== true || snapshot.run_id !== runId)
+				throw snapshot || {};
+			results = [ snapshot.luci, snapshot.core ];
+			results.forEach(function(result, index) {
+				if (result)
+					labels[index] = updateCheckStatus(names[index], result);
+			});
+			status.textContent = labels.join('；');
+			if (results[0] && results[1])
+				return;
+			return new Promise(function(resolve) { window.setTimeout(resolve, 1000); }).then(function() { return poll(runId); });
+		});
+	}
+	var results = [];
+	return callUpdateChecksStart().then(function(start) {
+		if (!start || start.ok !== true || !start.run_id)
+			throw start || {};
+		return poll(start.run_id);
+	}).catch(showError);
 }
 
 function runtimeStopButton() {
@@ -1456,7 +1536,18 @@ function summaryTable(data, takeover, task, state) {
 	var dashboardReady = componentInstalled(status, [ 'dashboard', 'ui' ]);
 	var subscriptionReady = subscriptionConfigured(status);
 	var takeoverText = takeoverState(takeover);
-	var takeoverTone = takeover && takeover.pending === true ? 'info' : (takeoverText === _('已生效') ? 'success' : 'warning');
+	var warning = mihomoRunning && runtimeWarning(takeover);
+	var mihomoStatus = statusBadge(mihomoSummary(data, status, warning), mihomoRunning && !warning ? 'success' : 'warning');
+	var mihomoActions = [ recentTaskButton() ];
+
+	if (mihomoRunning)
+		mihomoActions.unshift(runtimeIssueReportButton(takeover));
+	if (warning && state.id !== 'running') {
+		mihomoStatus = E('div', {}, [
+			mihomoStatus,
+			E('div', { 'class': 'localclash-muted' }, [ warning ])
+		]);
+	}
 
 	return E('table', { 'class': 'table cbi-section-table localclash-summary-table' }, [
 		E('tbody', {}, [
@@ -1465,11 +1556,11 @@ function summaryTable(data, takeover, task, state) {
 				E('th', { 'class': 'th', 'scope': 'col' }, [ _('目前状态') ]),
 				E('th', { 'class': 'th cbi-section-actions', 'scope': 'col' }, [ _('操作') ])
 			]),
-			summaryActionRow(_('Mihomo 核心'), statusBadge(mihomoSummary(data, status), mihomoRunning ? 'success' : 'warning'), [ recentTaskButton() ]),
+			summaryActionRow(_('Mihomo 核心'), mihomoStatus, mihomoActions),
 			E('tr', { 'class': 'tr cbi-rowstyle-1' }, [
 				E('td', { 'class': 'td', 'data-title': _('项目') }, [ _('网络接管') ]),
 				E('td', { 'class': 'td', 'data-title': _('目前状态') }, [
-					statusBadge(takeoverText, takeoverTone, { 'id': 'localclash-overview-takeover-status' })
+					statusBadge(takeoverText, takeoverTone(takeover), { 'id': 'localclash-overview-takeover-status' })
 				]),
 				E('td', { 'class': 'td cbi-section-actions', 'id': 'localclash-overview-takeover-actions' }, takeoverSummaryActions(takeover))
 			]),
@@ -1545,160 +1636,134 @@ function copyText(text) {
 
 function takeoverIssueLogs() {
 	return callTakeoverLogs().then(function(logs) {
-		if (!logs || logs.ok === false)
-			throw new Error(logs && (logs.message || logs.code) || _('无法读取网络接管诊断。'));
-		return logs;
+		return takeoverIssueReport.validateReport(logs);
 	});
 }
 
-function takeoverIssueButtonBusy(button, busy, label) {
+function issueReportButtonBusy(button, busy, label) {
 	button.disabled = busy;
-	button.textContent = busy ? _('正在准备诊断…') : label;
-	if (busy) {
-		button.setAttribute('aria-busy', 'true');
-		button.classList.add('localclash-busy');
-	}
-	else {
-		button.removeAttribute('aria-busy');
-		button.classList.remove('localclash-busy');
-	}
+	button.textContent = busy ? _('正在收集诊断…') : label;
+	button.setAttribute('aria-busy', busy ? 'true' : 'false');
 }
 
-function takeoverIssueCopyButton() {
-	var label = _('复制 Takeover Log');
+function downloadIssueReport(issue) {
+	var url = URL.createObjectURL(new Blob([ issue.full_report ], { type: 'text/plain;charset=utf-8' }));
+	var link = E('a', { href: url, download: issue.filename });
+	document.body.appendChild(link);
+	link.click();
+	document.body.removeChild(link);
+	window.setTimeout(function() { URL.revokeObjectURL(url); }, 0);
+}
 
+function showIssueReport(logs, issue, labels) {
+	var reportId = 'localclash-' + labels.kind + '-report';
+	var preview = E('textarea', {
+		'id': reportId + '-preview',
+		'class': 'cbi-input-textarea localclash-copybox',
+		'readonly': 'readonly',
+		'rows': 16,
+		'aria-label': _('完整问题报告')
+	}, [ issue.full_report ]);
+	var status = E('p', { 'id': reportId + '-status', 'role': 'status' }, [
+		_('请检查报告内容。回报 GitHub 时上传完整文本文件作为附件，避免正文长度限制丢失日志。')
+	]);
+	function copyReport() {
+		return copyText(issue.full_report).then(function() {
+			status.textContent = _('完整报告已复制。到 GitHub 回报时，请上传下载的完整报告文件。');
+		}).catch(function(err) {
+			status.textContent = _('复制失败：') + (err.message || String(err)) + _('。可选中下方完整文本手动复制，或下载报告文件。');
+			throw err;
+		});
+	}
+	var githubButton = E('button', {
+		type: 'button',
+		'class': 'btn cbi-button cbi-button-action',
+		click: function() {
+			var issueWindow = window.open('about:blank', '_blank');
+			if (!issueWindow) {
+				status.textContent = _('浏览器阻止了新标签页。请允许弹窗后重试；完整报告仍保留在此页面。');
+				return null;
+			}
+			issueWindow.opener = null;
+			try {
+				downloadIssueReport(issue);
+				status.textContent = _('请将刚下载的报告文件上传到 GitHub Issue 正文，确认附件上传完成后再提交。');
+				issueWindow.location.replace(issue.url);
+			}
+			catch (err) {
+				issueWindow.close();
+				status.textContent = _('下载或打开 GitHub 失败：') + (err.message || String(err)) + _('。完整报告仍保留在此页面。');
+			}
+		}
+	}, [ _('下载并打开 GitHub') ]);
+	ui.showModal(labels.title, [
+		E('p', {}, [ logs.complete ? _('诊断已采集。') : _('部分证据未取得；报告已保留具体失败、原始输出和缺失原因。') ]),
+		status,
+		preview,
+		actionRow([
+			E('button', {
+				type: 'button', 'class': 'btn cbi-button',
+				click: function() { return copyReport().catch(function() {}); }
+			}, [ labels.copy ]),
+			E('button', {
+				type: 'button', 'class': 'btn cbi-button',
+				click: function() { downloadIssueReport(issue); }
+			}, [ _('下载报告') ]),
+			githubButton,
+			E('button', {
+				type: 'button', 'class': 'btn',
+				click: function() { ui.hideModal(); }
+			}, [ _('关闭') ])
+		])
+	]);
+}
+
+function showTakeoverReport(logs) {
+	showIssueReport(logs, takeoverIssueReport.buildGitHubIssue(logs), {
+		kind: 'takeover', title: _('网络接管问题报告'), copy: _('复制完整报告')
+	});
+}
+
+function issueReportButton(label, showReport) {
 	return E('button', {
-		'type': 'button',
+		type: 'button',
 		'class': 'btn cbi-button localclash-button',
-		'click': function(ev) {
+		click: function(ev) {
 			ev.preventDefault();
 			var button = ev.currentTarget;
 			if (button.disabled)
 				return null;
-			if (!window.confirm(_('接管诊断可能包含接口名、主机名或网络地址。确认复制？')))
-				return null;
-
-			takeoverIssueButtonBusy(button, true, label);
-			return takeoverIssueLogs().then(function(logs) {
-				return copyText(takeoverIssueReport.buildFullReport(logs));
-			}).then(function() {
-				ui.addNotification(null, E('p', {}, [ _('完整 Takeover Issue 报告已复制。') ]), 'info');
-			}).catch(showError).finally(function() {
-				takeoverIssueButtonBusy(button, false, label);
+			issueReportButtonBusy(button, true, label);
+			return takeoverIssueLogs().then(showReport).catch(showError).finally(function() {
+				issueReportButtonBusy(button, false, label);
 			});
 		}
 	}, [ label ]);
 }
 
-function takeoverGitHubIssueButton() {
-	var label = _('到 GitHub 回报 Issue');
-	var button = E('button', {
-		'type': 'button',
-		'class': 'btn cbi-button cbi-button-action localclash-button',
-		'click': function(ev) {
-			ev.preventDefault();
-			var button = ev.currentTarget;
-			var loginCheckbox = document.getElementById('localclash-github-login-confirmed');
-			var issueWindow;
-			if (button.disabled || !loginCheckbox || loginCheckbox.checked !== true)
-				return null;
-			if (!window.confirm(_('你已确认登入 GitHub。LuCI 将把经过遮罩的接管诊断预填到 GitHub，并把完整报告复制到剪贴板。提交前仍请检查隐私信息。继续？')))
-				return null;
-
-			issueWindow = window.open('about:blank', '_blank');
-			if (issueWindow) {
-				try {
-					issueWindow.opener = null;
-					issueWindow.document.title = 'Preparing localClash takeover issue';
-					issueWindow.document.body.textContent = 'Preparing takeover diagnostics…';
-				}
-				catch (e) {}
-			}
-
-			loginCheckbox.disabled = true;
-			takeoverIssueButtonBusy(button, true, label);
-			return takeoverIssueLogs().then(function(logs) {
-				var issue = takeoverIssueReport.buildGitHubIssue(logs);
-				if (issue.url_length > issue.url_limit)
-					throw new Error(_('生成的 GitHub Issue URL 超出安全长度限制。'));
-
-				return copyText(issue.full_report).then(function() {
-					return true;
-				}).catch(function() {
-					return false;
-				}).then(function(copied) {
-					if (issueWindow && !issueWindow.closed) {
-						try {
-							issueWindow.location.replace(issue.url);
-						}
-						catch (e) {
-							window.location.href = issue.url;
-						}
-					}
-					else {
-						window.location.href = issue.url;
-					}
-
-					if (copied)
-						ui.addNotification(null, E('p', {}, [ _('GitHub 已预填最新接管诊断；完整报告也已复制。') ]), 'info');
-					else
-						ui.addNotification(null, E('p', {}, [ _('GitHub 已预填最新接管诊断，但浏览器未允许复制完整报告。') ]), 'warning');
-				});
-			}).catch(function(err) {
-				if (issueWindow && !issueWindow.closed)
-					issueWindow.close();
-				showError(err);
-			}).finally(function() {
-				takeoverIssueButtonBusy(button, false, label);
-				loginCheckbox.disabled = false;
-				button.disabled = loginCheckbox.checked !== true;
-				button.setAttribute('aria-disabled', button.disabled ? 'true' : 'false');
-			});
-		}
-	}, [ label ]);
-	button.disabled = true;
-	button.setAttribute('aria-disabled', 'true');
-	return button;
+function takeoverIssueReportButton() {
+	return issueReportButton(_('生成问题报告'), showTakeoverReport);
 }
 
-function takeoverGitHubLoginConfirmation(button) {
-	return E('label', { 'class': 'localclash-inline-check localclash-github-login-confirmation' }, [
-		namedControl(E('input', {
-			'id': 'localclash-github-login-confirmed',
-			'type': 'checkbox',
-			'name': 'localclash-github-login-confirmed',
-			'change': function(ev) {
-				button.disabled = ev.target.checked !== true;
-				button.setAttribute('aria-disabled', button.disabled ? 'true' : 'false');
-			}
-		}), 'localclash-github-login-confirmed'),
-		E('span', { 'class': 'localclash-inline-check-title' }, [ _('我已登入 GitHub') ]),
-		E('span', { 'class': 'localclash-inline-check-help' }, [
-			_('GitHub 要求登入后才能建立 Issue；勾选后才会启用回报按钮。')
-		])
-	]);
+function runtimeIssueReportButton(takeover) {
+	return issueReportButton(_('生成运行问题报告'), function(logs) {
+		showIssueReport(logs, takeoverIssueReport.buildRuntimeGitHubIssue(logs, takeover), {
+			kind: 'runtime', title: _('运行问题报告'), copy: _('复制日志和诊断')
+		});
+	});
 }
 
 function takeoverIssueReportBody() {
-	var githubButton = takeoverGitHubIssueButton();
-
 	return E('div', { 'class': 'localclash-takeover-issue-report' }, [
 		E('p', { 'class': 'localclash-muted' }, [
-			_('如果网络接管再次失效，可复制完整报告，或直接打开 localclash-luci 的 GitHub New Issue。使用 GitHub 回报前必须先登入 GitHub；按钮会预填问题模板和最近的有界诊断，请检查内容后再按 Submit new issue。')
+			_('生成包含失败原因、任务结果、运行时日志及网络快照的完整报告。预览后下载完整文本文件，到 GitHub 作为附件上传；也可复制全文用于排障。')
 		]),
-		takeoverGitHubLoginConfirmation(githubButton),
-		actionRow([
-			takeoverIssueCopyButton(),
-			githubButton
-		])
+		actionRow([ takeoverIssueReportButton() ])
 	]);
 }
 
 function mcpGuidanceBody(help) {
-	if (help && help.loading === true)
-		return E('p', { 'class': 'localclash-muted' }, [ _('正在加载 MCP 接入指令…') ]);
-
-	var text = (help && help.text) || '';
+	var text = help.text;
 	var rows = Math.max(10, text.split(/\r?\n/).length + 2);
 
 	return E('div', {}, [
@@ -1721,16 +1786,34 @@ function mcpGuidanceBody(help) {
 	]);
 }
 
-function supportAndDiagnostics(help) {
+function supportAndDiagnostics() {
+	var helpRequest;
+	var bodyId = 'localclash-overview-mcp-body';
+
 	return section(_('帮助与诊断'), E('div', { 'class': 'localclash-support-list' }, [
-		E('details', { 'class': 'localclash-support-item' }, [
+		E('details', {
+			'class': 'localclash-support-item',
+			'toggle': function(ev) {
+				if (!ev.currentTarget.open || helpRequest)
+					return;
+
+				replaceContent(bodyId, E('p', { 'class': 'localclash-muted' }, [ _('正在加载 MCP 接入指令…') ]));
+				helpRequest = callMcpHelp().then(function(help) {
+					if (!help || help.ok !== true || typeof help.text !== 'string')
+						throw new Error(help && (help.message || help.code) || _('未知错误'));
+					replaceContent(bodyId, mcpGuidanceBody(help));
+				}).catch(function(err) {
+					replaceContent(bodyId, E('p', {}, [ formatText(_('读取 MCP 接入指令失败：%s'), err.message || String(err)) ]));
+					helpRequest = null;
+				});
+				return helpRequest;
+			}
+		}, [
 			E('summary', {}, [
 				E('span', {}, [ _('Agent Skill 与 MCP 接入') ]),
 				E('small', {}, [ _('复制接入指令') ])
 			]),
-			E('div', { 'id': 'localclash-overview-mcp-body', 'class': 'localclash-support-body' }, [
-				mcpGuidanceBody(help)
-			])
+			E('div', { 'id': bodyId, 'class': 'localclash-support-body' })
 		]),
 		E('details', { 'class': 'localclash-support-item' }, [
 			E('summary', {}, [
@@ -1742,19 +1825,11 @@ function supportAndDiagnostics(help) {
 	]), 'localclash-support');
 }
 
-function refreshMcpGuidance() {
-	return callMcpHelp().catch(function(err) {
-		return { ok: false, text: '', message: err.message || String(err) };
-	}).then(function(help) {
-		replaceContent('localclash-overview-mcp-body', mcpGuidanceBody(help));
-	});
-}
-
 return view.extend({
 	load: function() {
 		return Promise.all([
 			callOneClickUpdatePreferences().catch(function() { return null; }),
-			loadDashboardURL().catch(function() { return null; })
+			dashboardAccess.loadURL(window.location).catch(function() { return null; })
 		]);
 	},
 
@@ -1767,11 +1842,7 @@ return view.extend({
 
 		oneClickUpdatePreferencesData = results[0] || null;
 		dashboardURL = results[1];
-		deferAfterPaint(function() {
-			refreshOverviewStatus();
-			resumeTaskIfNeeded();
-		}, 600);
-		deferAfterPaint(refreshMcpGuidance, 1200);
+		window.setTimeout(refreshOverviewStatus, 0);
 
 		return E('main', {
 			'class': 'cbi-map localclash-view localclash-overview',
@@ -1791,7 +1862,7 @@ return view.extend({
 				summaryLoadingTable()
 			]), 'localclash-summary'),
 			oneClickUpdateSection(),
-			supportAndDiagnostics({ loading: true })
+			supportAndDiagnostics()
 		]);
 	}
 });

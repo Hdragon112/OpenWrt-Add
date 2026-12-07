@@ -6,6 +6,7 @@ const path = require('path');
 const vm = require('vm');
 
 const viewRoot = path.resolve(__dirname, '../openwrt/luci-app-localclash/htdocs/luci-static/resources/view/localclash');
+const logsSource = fs.readFileSync(path.join(viewRoot, '../../localclash/task-logs.js'), 'utf8');
 
 function element(tag, attrs, children) {
 	return {
@@ -17,15 +18,37 @@ function element(tag, attrs, children) {
 	};
 }
 
-function loadView(view) {
+function loadView(view, readLogs = async () => ({ logs: ['restart phase'] })) {
 	const source = fs.readFileSync(path.join(viewRoot, view + '.js'), 'utf8');
 	const functions = ['taskLabel', 'trackTask', 'resumeTaskIfNeeded', 'liveTaskButton', 'recentTaskButton'];
+	if (view === 'overview')
+		functions.push('statePanelActions', 'oneClickUpdateSection');
 	const functionSource = functions.map(name => {
 		const match = source.match(new RegExp('^function ' + name + '\\([^]*?^}', 'm'));
 		assert(match, view + ': missing ' + name);
 		return match[0];
 	}).join('\n');
-	const state = { statuses: [], modals: [], statusCalls: 0, cleared: 0 };
+	const state = { statuses: [], modals: [], statusCalls: 0, logCalls: 0, timers: new Map() };
+	const window = {
+		setTimeout: callback => {
+			const id = Symbol('timer');
+			state.timers.set(id, callback);
+			return id;
+		},
+		clearTimeout: id => state.timers.delete(id)
+	};
+	const taskLogs = new Function('baseclass', 'rpc', 'window', '_', logsSource)(
+		{ extend: value => value },
+		{ declare: spec => {
+			assert.strictEqual(spec.method, 'bootstrap_logs');
+			assert.strictEqual(spec.nobatch, true, 'log and status requests must use separate XHRs');
+			return () => {
+				state.logCalls++;
+				return readLogs();
+			};
+		} },
+		window, value => value
+	);
 	const taskStatus = async () => {
 		state.statusCalls++;
 		assert(state.statuses.length, view + ': unexpected task status request');
@@ -39,13 +62,13 @@ function loadView(view) {
 		_: value => value,
 		E: element,
 		formatText: (text, ...args) => text.replace(/%s/g, () => String(args.shift())),
-		formatLogLines: lines => lines.join('\n'),
 		transientTaskRpcError: error => error.message === 'NetworkError',
 		delay: async () => {},
 		markTaskSeen: () => {},
 		callBootstrapTaskStatus: taskStatus,
 		callTaskStatus: taskStatus,
-		callBootstrapLogs: async () => ({ logs: ['restart phase'] }),
+		updateOneClickUpdateButton: task => { state.oneClickTask = task; },
+		taskLogs,
 		showTaskModal: (title, cancellable, options) => {
 			const modal = { title, cancellable, options };
 			for (const key of ['statusLine', 'logOutput', 'resultOutput', 'cancelButton', 'closeButton'])
@@ -54,12 +77,9 @@ function loadView(view) {
 			state.modals.push(modal);
 			return modal;
 		},
-		window: {
-			setInterval: () => 1,
-			clearInterval: () => { state.cleared++; }
-		}
+		window
 	});
-	vm.runInContext('var taskResumeChecked = false;\n' + functionSource, context);
+	vm.runInContext('var taskResumeChecked = false, oneClickUpdateModal = null;\n' + functionSource, context);
 	return { source, state, context, modal: () => state.modals[state.modals.length - 1] };
 }
 
@@ -69,6 +89,17 @@ function task(fields) {
 
 function click(button) {
 	return button.attrs.click({ preventDefault() {}, currentTarget: button });
+}
+
+function resumeTask(test, view, running, terminal) {
+	if (view === 'overview') {
+		// The overview already has the initial status. The resumed task reads
+		// status again after completion to update the one-click button.
+		test.state.statuses.push(terminal, terminal);
+		return test.context.resumeTaskIfNeeded(running);
+	}
+	test.state.statuses.push(running, terminal);
+	return test.context.resumeTaskIfNeeded();
 }
 
 async function testView(view) {
@@ -111,18 +142,30 @@ async function testView(view) {
 	assert.strictEqual(JSON.parse(test.modal().resultOutput.textContent).code, 'restore_failed');
 
 	test = loadView(view);
-	test.state.statuses.push(task({ running: true, started_at: 123 }), task({ done: true, result: { ok: true } }));
-	await test.context.resumeTaskIfNeeded();
+	const running = task({ running: true, started_at: 123 });
+	const terminal = task({ done: true, running: false, result: { ok: true } });
+	await resumeTask(test, view, running, terminal);
 	assert.strictEqual(test.modal().title, '重启');
 	assert.strictEqual(test.modal().cancellable, false, view + ': resumed restart permits cancellation');
 	assert.strictEqual(test.modal().options.task.task_id, 'restart-123');
 	assert.strictEqual(test.modal().options.startedAt, 123);
-	await test.context.resumeTaskIfNeeded();
+	if (view === 'overview')
+		assert.strictEqual(test.state.oneClickTask, terminal, 'one-click button did not receive final task status');
+	await test.context.resumeTaskIfNeeded(view === 'overview' ? running : undefined);
 	assert.strictEqual(test.state.modals.length, 1, view + ': duplicated resume modal');
 
 	test = loadView(view);
-	test.state.statuses.push(task({ running: true }), task({ task_id: 'replacement', done: true, result: { ok: true } }));
-	await test.context.resumeTaskIfNeeded();
+	const poolTask = { task: 'pool_capability', task_id: 'pool-123', running: true, cancellable: false };
+	if (view === 'overview')
+		await test.context.resumeTaskIfNeeded(poolTask);
+	else {
+		test.state.statuses.push(poolTask);
+		await test.context.resumeTaskIfNeeded();
+	}
+	assert.strictEqual(test.state.modals.length, 0, view + ': background pool work opened a modal on navigation');
+
+	test = loadView(view);
+	await resumeTask(test, view, running, task({ task_id: 'replacement', done: true, result: { ok: true } }));
 	assert.match(test.modal().statusLine.textContent, /任务失败.*任务记录已变化/,
 		view + ': resume did not preserve task identity');
 
@@ -151,6 +194,7 @@ async function testView(view) {
 	assert.strictEqual(test.modal().statusLine.textContent, '任务失败：最近重启失败');
 	assert.strictEqual(JSON.parse(test.modal().resultOutput.textContent).code, 'restore_failed');
 	assert.strictEqual(test.state.statusCalls, 1, view + ': completed recent task keeps polling');
+	assert.strictEqual(test.state.logCalls, 1, view + ': completed recent task reads the logs more than once');
 
 	test = loadView(view);
 	test.state.statuses.push({ running: false, done: false });
@@ -167,9 +211,106 @@ async function testView(view) {
 	process.stdout.write('PASS ' + view + ': restart task tracking, cancellation, identity, resume, recent results\n');
 }
 
+async function testMinimizedUpdate() {
+	const logReplies = [];
+	const test = loadView('overview', () => new Promise(resolve => logReplies.push(resolve)));
+	const { context, state } = test;
+	const flush = () => new Promise(resolve => setImmediate(resolve));
+	const running = { task: 'one_click_update', task_id: 'update-42', running: true, started_at: Math.floor(Date.now() / 1000) - 610 };
+	const complete = { ...running, running: false, done: true, result: { ok: true } };
+	let nextStatus;
+	context.callBootstrapTaskStatus = () => new Promise(resolve => { nextStatus = resolve; });
+	context.refreshOverviewStatus = () => Promise.resolve();
+	context.showError = error => { throw error; };
+	const makeModal = context.showTaskModal;
+	let visible = true, automaticHides = 0;
+	context.showTaskModal = (...args) => Object.assign(makeModal(...args), {
+		show() { visible = true; },
+		isVisible() { return visible; },
+		minimize() { automaticHides++; visible = false; },
+		finish() {}
+	});
+
+	const tracking = context.trackTask('一键更新', Promise.resolve({ ...running, started: true }), { oneClickUpdate: true });
+	await flush();
+	const modal = context.oneClickUpdateModal;
+	nextStatus(running);
+	await flush();
+	assert.strictEqual(visible, true, 'the download must stay visible before handoff');
+	nextStatus({ ...running, update_phase: 'pools' });
+	await flush();
+	assert.strictEqual(visible, false, 'materials-ready must minimize the live update');
+	const [outputButton] = context.statePanelActions({ id: 'task_running' });
+	await click(outputButton);
+	assert.strictEqual(visible, true);
+	assert.match(modal.statusLine.textContent, /任务已执行 61\d 秒/);
+	assert.strictEqual(modal.logOutput.textContent, '正在读取最新任务日志…');
+	logReplies.shift()({ logs: ['download'] }); // Read started before minimization.
+	await flush();
+	assert.strictEqual(modal.logOutput.textContent, '正在读取最新任务日志…', 'stale download snapshot must not replay');
+	modal.logOutput.scrollHeight = 200;
+	logReplies.shift()({ logs: ['download', 'preparing pools'] });
+	await flush();
+	assert.strictEqual(modal.logOutput.textContent, 'download\npreparing pools');
+	assert.strictEqual(modal.logOutput.scrollTop, 200);
+	nextStatus({ ...running, update_phase: 'applying' });
+	await flush();
+	assert.strictEqual(visible, true, 'manually reopened progress must stay visible');
+	assert.strictEqual(automaticHides, 1);
+	assert.strictEqual(state.modals.length, 1, 'reopening must reuse the same task modal');
+	visible = false;
+	Object.assign(context, {
+		section: (title, content) => content,
+		oneClickUpdateButton: () => null, oneClickUpdatePreferenceControl: () => null,
+		preserveCustomSitesIndicator: () => null
+	});
+	const progress = context.oneClickUpdateSection().children[0].children.find(el => el && el.attrs.id === 'localclash-one-click-update-progress');
+	await click(progress);
+	assert.strictEqual(visible, true);
+	assert.strictEqual(state.modals.length, 1);
+	assert.strictEqual(logReplies.length, 1, 'reopening must fetch immediately without waiting for the poll timer');
+	logReplies.shift()({ logs: ['download', 'preparing pools', 'applying'] });
+	await flush();
+	assert.match(modal.logOutput.textContent, /applying$/);
+	nextStatus(complete);
+	await flush();
+	logReplies.shift()({ logs: ['complete'] });
+	await tracking;
+	assert.strictEqual(context.oneClickUpdateModal, null);
+	assert.strictEqual(JSON.parse(modal.resultOutput.textContent).ok, true);
+}
+
+async function testSlowLogs() {
+	const logReplies = [];
+	const test = loadView('index', () => new Promise(resolve => { logReplies.push(resolve); }));
+	let finishStatus;
+	test.state.statuses.push(new Promise(resolve => { finishStatus = resolve; }));
+	const tracking = test.context.trackTask('重启', Promise.resolve({ started: true, task_id: 'restart-123' }));
+	const flush = () => new Promise(resolve => setImmediate(resolve));
+	await flush();
+	assert.strictEqual(test.state.logCalls, 1);
+	assert.strictEqual(test.state.timers.size, 0, 'no new log request should be scheduled while one is pending');
+	assert.strictEqual(test.state.statusCalls, 1, 'a pending log read must leave status polling independent');
+	finishStatus(task({ done: true, result: { ok: true } }));
+	await flush();
+	assert.strictEqual(test.modal().statusLine.textContent, '任务完成。');
+	assert.strictEqual(JSON.parse(test.modal().resultOutput.textContent).ok, true);
+	assert.strictEqual(test.state.logCalls, 1, 'the terminal log read must wait for the outstanding read');
+	logReplies.shift()({ logs: ['progress'] });
+	await flush();
+	assert.strictEqual(test.state.logCalls, 2);
+	logReplies.shift()({ logs: ['progress', 'completed'] });
+	await tracking;
+	assert.strictEqual(test.modal().statusLine.textContent, '任务完成。');
+	assert.strictEqual(test.modal().logOutput.textContent, 'progress\ncompleted');
+	assert.strictEqual(test.state.timers.size, 0);
+}
+
 (async () => {
 	await testView('overview');
 	await testView('index');
+	await testSlowLogs();
+	await testMinimizedUpdate();
 	process.stdout.write('runtime restart UI tests passed\n');
 })().catch(error => {
 	console.error(error);

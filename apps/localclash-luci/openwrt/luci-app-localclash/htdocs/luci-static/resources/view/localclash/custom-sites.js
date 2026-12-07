@@ -3,6 +3,7 @@
 'require rpc';
 'require ui';
 'require localclash.style as localclashStyle';
+'require localclash.task-logs as taskLogs';
 'require localclash.custom-sites as customSitesUI';
 
 var callCustomSitesGet = rpc.declare({
@@ -21,12 +22,6 @@ var callCustomSitesTransactAsync = rpc.declare({
 var callTaskStatus = rpc.declare({
 	object: 'localclash',
 	method: 'task_status',
-	expect: { '': {} }
-});
-
-var callBootstrapLogs = rpc.declare({
-	object: 'localclash',
-	method: 'bootstrap_logs',
 	expect: { '': {} }
 });
 
@@ -65,9 +60,12 @@ function validateEntry(entry, route) {
 function validateSnapshot(customSites) {
 	if (!customSites || !Array.isArray(customSites.proxy) || !Array.isArray(customSites.direct))
 		throw new Error(_('Core 返回的 custom_sites.proxy/direct 列表无效。'));
+	if (!Array.isArray(customSites.reject))
+		throw new Error(_('Core 未返回禁止访问列表，请先更新 Core 以支持禁止访问分组。'));
 
 	customSites.proxy.forEach(function(entry) { validateEntry(entry, _('代理')); });
 	customSites.direct.forEach(function(entry) { validateEntry(entry, _('直连')); });
+	customSites.reject.forEach(function(entry) { validateEntry(entry, _('禁止访问')); });
 	return customSites;
 }
 
@@ -96,13 +94,9 @@ function showMutationResult(result) {
 	ui.addNotification(null, E('p', {}, [ result.summary || _('自定义网站设置已保存。') ]), 'info');
 }
 
-function formatLogLines(lines) {
-	return lines && lines.length ? lines.join('\n') : _('等待任务输出…');
-}
-
 function runMutationTask(title, operation, pattern, route, id) {
 	var startedAt = Date.now();
-	var timer;
+	var logs;
 	var statusLine = E('p', { 'class': 'localclash-task-status' }, [ _('正在启动任务…') ]);
 	var logOutput = E('pre', { 'class': 'localclash-task-log' }, [ _('等待任务输出…') ]);
 	var resultOutput = E('pre', { 'class': 'localclash-result localclash-task-result' }, []);
@@ -120,13 +114,13 @@ function runMutationTask(title, operation, pattern, route, id) {
 		E('div', { 'class': 'right' }, [ closeButton ])
 	]);
 
-	function updateLogs() {
-		return callBootstrapLogs().then(function(result) {
-			var elapsed = Math.max(0, Math.round((Date.now() - startedAt) / 1000));
-			statusLine.textContent = formatText(_('任务执行中，已等待 %s 秒。'), elapsed);
-			logOutput.textContent = formatLogLines((result && result.logs) || []);
-			logOutput.scrollTop = logOutput.scrollHeight;
-		});
+	function showProgress() {
+		var elapsed = Math.max(0, Math.round((Date.now() - startedAt) / 1000));
+		statusLine.textContent = formatText(_('任务执行中，已等待 %s 秒。'), elapsed);
+	}
+
+	function showLogError(err) {
+		statusLine.textContent = formatText(_('无法读取任务输出：%s'), err.message || String(err));
 	}
 
 	function waitForCompletion() {
@@ -142,23 +136,24 @@ function runMutationTask(title, operation, pattern, route, id) {
 	return callCustomSitesTransactAsync(operation, pattern || '', route || '', id || '').then(function(started) {
 		if (!started || started.started !== true)
 			throw resultError(started);
-		timer = window.setInterval(updateLogs, 1000);
-		return updateLogs().then(waitForCompletion);
+		logs = taskLogs.monitor(logOutput, showProgress, showLogError);
+		logs.start();
+		return waitForCompletion();
 	}).then(function(finalResult) {
-		window.clearInterval(timer);
-		return updateLogs().catch(function() {}).then(function() { return finalResult; });
-	}).then(function(finalResult) {
+		var finalLogs = logs.finish();
 		resultOutput.textContent = JSON.stringify(finalResult, null, 2);
 		if (!finalResult || finalResult.ok !== true) {
 			statusLine.textContent = formatText(_('任务失败：%s'), finalResult && (finalResult.message || finalResult.code) || _('未知错误'));
-			return;
+			return finalLogs;
 		}
 		showMutationResult(finalResult);
 		statusLine.textContent = _('任务完成，规则已经过验证并应用。');
+		return finalLogs;
 	}).catch(function(err) {
-		window.clearInterval(timer);
+		var finalLogs = logs && logs.finish();
 		statusLine.textContent = formatText(_('任务失败：%s'), err.message || String(err));
 		resultOutput.textContent = JSON.stringify({ ok: false, message: err.message || String(err) }, null, 2);
+		return finalLogs;
 	}).finally(function() {
 		closeButton.disabled = false;
 	});
@@ -174,13 +169,14 @@ function showAddDialog() {
 	});
 	var proxy = E('input', { 'type': 'radio', 'name': 'localclash-custom-site-route', 'value': 'proxy', 'checked': 'checked' });
 	var direct = E('input', { 'type': 'radio', 'name': 'localclash-custom-site-route', 'value': 'direct' });
+	var reject = E('input', { 'type': 'radio', 'name': 'localclash-custom-site-route', 'value': 'reject' });
 	var saveLabel = _('保存');
 	var save = E('button', {
 		'type': 'button',
 		'class': 'btn cbi-button cbi-button-apply',
 		'click': function() {
 			var pattern = input.value.trim();
-			var route = direct.checked ? 'direct' : 'proxy';
+			var route = reject.checked ? 'reject' : (direct.checked ? 'direct' : 'proxy');
 
 			if (!pattern) {
 				ui.addNotification(null, E('p', {}, [ _('请输入网站。') ]), 'danger');
@@ -205,7 +201,8 @@ function showAddDialog() {
 			E('fieldset', { 'class': 'localclash-route-choice' }, [
 				E('legend', {}, [ _('策略') ]),
 				E('label', {}, [ proxy, E('span', {}, [ _('代理出口') ]) ]),
-				E('label', {}, [ direct, E('span', {}, [ _('直连') ]) ])
+				E('label', {}, [ direct, E('span', {}, [ _('直连') ]) ]),
+				E('label', {}, [ reject, E('span', {}, [ _('禁止访问') ]) ])
 			])
 		]),
 		E('div', { 'class': 'right' }, [
@@ -286,7 +283,8 @@ function customSiteLists(customSites) {
 	var duplicateIDs = customSitesUI.crossListDuplicateIDs(customSites);
 	return E('div', {}, [
 		siteList(_('自訂代理網站'), _('通过“自訂代理網站”策略组选择自动、手动或可用的 GEO 地区出口。'), customSites.proxy, duplicateIDs),
-		siteList(_('自訂直連網站'), _('这些网站通过仅包含 DIRECT 的“自訂直連網站”策略组连接。'), customSites.direct, duplicateIDs)
+		siteList(_('自訂直連網站'), _('这些网站通过仅包含 DIRECT 的“自訂直連網站”策略组连接。'), customSites.direct, duplicateIDs),
+		siteList(_('自定义禁止访问网站'), _('这些网站通过仅包含 REJECT 的策略组拒绝连接；三个列表统一按最后加入的规则优先。'), customSites.reject, duplicateIDs)
 	]);
 }
 
@@ -303,7 +301,7 @@ return view.extend({
 				E('div', { 'class': 'localclash-custom-sites-header-copy' }, [
 					E('h2', {}, [ _('网站分流') ]),
 					E('div', { 'class': 'cbi-map-descr' }, [
-						_('添加一个完整域名或 Mihomo 通配符域名，并选择代理或直连。最后成功加入的自定义规则优先。')
+						_('添加一个完整域名或 Mihomo 通配符域名，并选择代理、直连或禁止访问。最后成功加入的自定义规则优先。')
 					])
 				]),
 				E('button', { 'type': 'button', 'class': 'btn cbi-button cbi-button-add', 'click': showAddDialog }, [ _('新增网站') ])

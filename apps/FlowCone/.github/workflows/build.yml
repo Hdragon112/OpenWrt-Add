@@ -13,9 +13,11 @@ on:
       - master
     paths:
       - 'openwrt/**'
-      - 'crates/**'
-      - 'Cargo.toml'
-      - 'Cargo.lock'
+      - 'crates/flowcone-daemon/**'
+
+concurrency:
+  group: build-${{ github.ref }}
+  cancel-in-progress: true
 
 permissions:
   contents: write
@@ -25,6 +27,35 @@ env:
   OPENWRT_MAJORS: '25'
 
 jobs:
+  check:
+    name: Format, clippy, unit tests & shellcheck
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout source
+        uses: actions/checkout@v7
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt,clippy
+
+      - name: Install shellcheck
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends shellcheck
+
+      - name: Run checks
+        run: |
+          cargo fmt --all -- --check
+          cargo clippy --workspace --all-targets -- -D warnings
+          cargo test --workspace --locked
+          (cd xtask && cargo fmt --check && cargo clippy --all-targets -- -D warnings)
+          shellcheck -s sh -e SC2034,SC3043 \
+            openwrt/flowcone/files/flowcone.init \
+            openwrt/nat6/files/nat6.init \
+            openwrt/nat6/files/nat6-flowcone.init
+          shellcheck -s sh openwrt/nat6/files/nat6.hotplug
+
   prepare:
     name: Prepare version and matrix
     runs-on: ubuntu-latest
@@ -118,6 +149,7 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends musl-tools
 
+          rustup update stable
           if [ "${{ matrix.arch }}" = "aarch64_generic" ]; then
             sudo apt-get install -y --no-install-recommends gcc-aarch64-linux-gnu
             rustup target add aarch64-unknown-linux-musl
@@ -140,95 +172,6 @@ jobs:
           chmod +x openwrt/flowcone/files/flowcone.bin
           cp LICENSE openwrt/flowcone/files/LICENSE
 
-      - name: Prepare Makefile for SDK build
-        shell: bash
-        run: |
-          set -euo pipefail
-          python3 - << 'PYEOF'
-          import re
-          import textwrap
-
-          with open('openwrt/flowcone/Makefile', 'r') as f:
-              orig = f.read()
-
-          v_m = re.search(r'^PKG_VERSION:=(.*)$', orig, re.M)
-          r_m = re.search(r'^PKG_RELEASE:=(.*)$', orig, re.M)
-          m_m = re.search(r'^PKG_MAINTAINER:=(.*)$', orig, re.M)
-
-          pkg_version = v_m.group(1).strip() if v_m else "0.1.0"
-          pkg_release = r_m.group(1).strip() if r_m else "1"
-          pkg_maintainer = m_m.group(1).strip() if m_m else "QiuSimons"
-
-          makefile = textwrap.dedent(f"""\
-          include $(TOPDIR)/rules.mk
-
-          PKG_NAME:=flowcone
-          PKG_VERSION:={pkg_version}
-          PKG_RELEASE:={pkg_release}
-
-          PKG_LICENSE:=GPL-3.0-or-later
-          PKG_LICENSE_FILES:=LICENSE
-          PKG_MAINTAINER:={pkg_maintainer}
-
-          include $(INCLUDE_DIR)/package.mk
-
-          FLOWCONE_RUST_ARCH_DEPENDS:=@(aarch64||arm||i386||i686||riscv64||x86_64)
-
-          define Package/flowcone
-            SECTION:=net
-            CATEGORY:=Network
-            SUBMENU:=Routing and Redirection
-            TITLE:=RFC 4787 Full-Cone NAT using eBPF and TCX
-            URL:=https://github.com/QiuSimons/FlowCone
-            DEPENDS:=$(FLOWCONE_RUST_ARCH_DEPENDS) \\
-              +nftables +kmod-sched-core +kmod-sched-bpf
-          endef
-
-          define Package/flowcone/description
-            Dual-stack RFC 4787 Full-Cone NAT for OpenWrt using eBPF and TCX.
-          endef
-
-          define Package/flowcone/conffiles
-          /etc/config/flowcone
-          endef
-
-          define Build/Prepare
-          \tmkdir -p $(PKG_BUILD_DIR)
-          \t$(CP) $(CURDIR)/files/LICENSE $(PKG_BUILD_DIR)/LICENSE
-          endef
-
-          define Build/Configure
-          endef
-
-          define Build/Compile
-          endef
-
-          define Package/flowcone/install
-          \t$(INSTALL_DIR) $(1)/usr/bin/
-          \t$(INSTALL_BIN) $(CURDIR)/files/flowcone.bin $(1)/usr/bin/flowcone
-
-          \t$(INSTALL_DIR) $(1)/etc/config/
-          \t$(INSTALL_CONF) $(CURDIR)/files/flowcone.config $(1)/etc/config/flowcone
-
-          \t$(INSTALL_DIR) $(1)/etc/init.d/
-          \t$(INSTALL_BIN) $(CURDIR)/files/flowcone.init $(1)/etc/init.d/flowcone
-          endef
-
-          define Package/flowcone/postrm
-          #!/bin/sh
-          rm -f /usr/share/nftables.d/chain-pre/srcnat/10-flowcone.nft
-          rm -f /usr/share/nftables.d/chain-pre/forward/10-flowcone.nft
-          rm -f /etc/nftables.d/flowcone.nft
-          exit 0
-          endef
-
-          $(eval $(call BuildPackage,flowcone))
-          """)
-
-          with open('openwrt/flowcone/Makefile', 'w') as f:
-              f.write(makefile)
-          PYEOF
-
       - name: Build packages
         uses: openwrt/gh-action-sdk@main
         env:
@@ -248,6 +191,9 @@ jobs:
 
       - name: Prepare renamed artifacts
         shell: bash
+        env:
+          ARCH: ${{ matrix.arch }}
+          SDK: ${{ matrix.sdk }}
         run: |
           set -euo pipefail
           mkdir -p dist
@@ -257,27 +203,27 @@ jobs:
             ext="${base##*.}"
             name="${base%.*}"
 
-            # Filter for FlowCone packages only
-            if [[ "$base" != *flowcone* && "$base" != nat6* ]]; then
-              continue
-            fi
+            # FlowCone packages only.
+            [[ "$base" == *flowcone* || "$base" == nat6* ]] || continue
 
-            if [[ "$name" == *"${{ matrix.arch }}"* ]] || [[ "$name" == *"all"* ]] || [[ "$name" == luci-* ]]; then
-              new_name="${name}-openwrt-${{ matrix.sdk }}.${ext}"
-            else
-              new_name="${name}-${{ matrix.arch }}-openwrt-${{ matrix.sdk }}.${ext}"
-            fi
+            # Architecture-independent packages ship once, from the x86_64 job.
+            noarch=0
+            [[ "$name" == *"_all"* || "$name" == *"-noarch"* || "$name" == luci-* || "$name" == nat6* ]] && noarch=1 || true
+            [[ $noarch == 1 && "$ARCH" != x86_64 ]] && continue || true
 
+            # Append the arch only when the package name does not already carry it.
+            suffix=""
+            [[ $noarch == 1 || "$name" == *"$ARCH"* ]] || suffix="-$ARCH"
+
+            # GitHub rewrites `~` to `.` in asset names, so sanitize locally too. The
+            # pattern needs \~ : a bare ~ does not match and the line becomes a no-op.
+            new_name="${name}${suffix}-openwrt-${SDK}.${ext}"
+            new_name="${new_name//\~/.}"
             cp "$f" "dist/${new_name}"
           done
 
           files=(dist/*)
-          if [ ${#files[@]} -eq 0 ]; then
-            echo "::error::No package files were copied to dist"
-            exit 1
-          fi
-
-          ls -lah dist
+          [ ${#files[@]} -gt 0 ] || { echo "::error::No package files were copied to dist"; exit 1; }
 
       - name: Upload build artifacts
         uses: actions/upload-artifact@v7
@@ -292,6 +238,7 @@ jobs:
     name: Publish release
     runs-on: ubuntu-latest
     needs:
+      - check
       - prepare
       - build
     steps:
@@ -301,12 +248,39 @@ jobs:
           path: release-dist
           merge-multiple: true
 
+      # Every run re-publishes the complete set, so drop whatever is there instead of
+      # trying to match names: GitHub rewrites `~` to `.` on upload, which makes any
+      # name comparison miss and the upload fail with "already_exists".
+      - name: Clear existing release assets
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+          RELEASE_TAG: ${{ needs.prepare.outputs.release_tag }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          if assets=$(gh release view "$RELEASE_TAG" --json assets -q '.assets[].name' 2>&1); then
+            while IFS= read -r asset; do
+              [ -n "$asset" ] || continue
+              echo "Deleting $asset"
+              gh release delete-asset "$RELEASE_TAG" "$asset" --yes
+            done <<< "$assets"
+          elif [ "$assets" = "release not found" ]; then
+            # A missing/inaccessible repository can also return 404; do not hide it.
+            gh api "repos/$GH_REPO" --silent
+            echo "Release $RELEASE_TAG does not exist yet; no assets to clear."
+          else
+            printf '::error::Failed to inspect release %s: %s\n' "$RELEASE_TAG" "$assets" >&2
+            exit 1
+          fi
+
       - name: Create or update GitHub release
         uses: softprops/action-gh-release@v3
         with:
           tag_name: ${{ needs.prepare.outputs.release_tag }}
           name: ${{ needs.prepare.outputs.release_name }}
           files: release-dist/*
+          overwrite_files: true
           generate_release_notes: true
           token: ${{ secrets.GITHUB_TOKEN }}
 

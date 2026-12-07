@@ -3,6 +3,7 @@
 'require rpc';
 'require ui';
 'require localclash.style as localclashStyle';
+'require localclash.task-logs as taskLogs';
 
 var callSubscriptionGet = rpc.declare({
 	object: 'localclash',
@@ -36,6 +37,34 @@ var callSubscriptionScheduleRunNow = rpc.declare({
 	expect: { '': {} }
 });
 
+var callPoolCapabilityGet = rpc.declare({
+	object: 'localclash',
+	method: 'pool_capability_get',
+	expect: { '': {} }
+});
+
+var callPoolCapabilitySetAsync = rpc.declare({
+	object: 'localclash',
+	method: 'pool_capability_set_async',
+	params: [ 'enabled' ],
+	nobatch: true,
+	expect: { '': {} }
+});
+
+var callPoolScheduleGet = rpc.declare({
+	object: 'localclash',
+	method: 'pool_schedule_get',
+	expect: { '': {} }
+});
+
+var callPoolScheduleSet = rpc.declare({
+	object: 'localclash',
+	method: 'pool_schedule_set_async',
+	nobatch: true,
+	params: [ 'enabled', 'period', 'enhanced_filter' ],
+	expect: { '': {} }
+});
+
 var callTaskStatus = rpc.declare({
 	object: 'localclash',
 	method: 'task_status',
@@ -47,19 +76,6 @@ var callTaskCancel = rpc.declare({
 	method: 'task_cancel',
 	expect: { '': {} }
 });
-
-var callBootstrapLogs = rpc.declare({
-	object: 'localclash',
-	method: 'bootstrap_logs',
-	expect: { '': {} }
-});
-
-function formatLogLines(lines) {
-	if (!lines || !lines.length)
-		return _('等待任务输出…');
-
-	return lines.join('\n');
-}
 
 function formatText(text) {
 	var args = Array.prototype.slice.call(arguments, 1);
@@ -179,7 +195,7 @@ function liveTaskButton(label, handler, extraClass) {
 			var button = ev.currentTarget;
 			var startedAt = Date.now();
 			var modal;
-			var timer;
+			var logs;
 
 			if (button.disabled)
 				return null;
@@ -190,16 +206,13 @@ function liveTaskButton(label, handler, extraClass) {
 			button.textContent = _('查看任务输出…');
 			modal = showTaskModal(label, true);
 
-			function updateLogs() {
-				return callBootstrapLogs().then(function(result) {
-					var elapsed = Math.max(0, Math.round((Date.now() - startedAt) / 1000));
-					var lines = (result && result.logs) || [];
-					modal.statusLine.textContent = formatText(_('任务执行中，已等待 %s 秒。'), elapsed);
-					modal.logOutput.textContent = formatLogLines(lines);
-					modal.logOutput.scrollTop = modal.logOutput.scrollHeight;
-				}).catch(function(err) {
-					modal.statusLine.textContent = formatText(_('无法读取任务输出：%s'), err.message || String(err));
-				});
+			function showProgress() {
+				var elapsed = Math.max(0, Math.round((Date.now() - startedAt) / 1000));
+				modal.statusLine.textContent = formatText(_('任务执行中，已等待 %s 秒。'), elapsed);
+			}
+
+			function showLogError(err) {
+				modal.statusLine.textContent = formatText(_('无法读取任务输出：%s'), err.message || String(err));
 			}
 
 			function waitForTaskCompletion() {
@@ -220,36 +233,34 @@ function liveTaskButton(label, handler, extraClass) {
 			}
 
 			return Promise.resolve().then(handler).then(function(result) {
-				var completion = (result && (result.started || result.running)) ? waitForTaskCompletion() : Promise.resolve(result);
-
-				timer = window.setInterval(updateLogs, 1000);
-				return updateLogs().then(function() {
-					return completion;
-				});
+				logs = taskLogs.monitor(modal.logOutput, showProgress, showLogError);
+				if (result && (result.started || result.running)) {
+					logs.start();
+					return waitForTaskCompletion();
+				}
+				return result;
 			}).then(function(finalResult) {
-				window.clearInterval(timer);
-				return updateLogs().then(function() {
-					return finalResult;
-				});
-			}).then(function(finalResult) {
+				var finalLogs = logs.finish();
 				if (finalResult && finalResult.ok === false)
 					modal.statusLine.textContent = formatText(_('任务失败：%s'), finalResult.message || finalResult.code || _('未知错误'));
 				else {
-					modal.statusLine.textContent = _('任务完成。');
+					var warnings = finalResult && Array.isArray(finalResult.warnings) ? finalResult.warnings : [];
+					modal.statusLine.textContent = warnings.length ?
+						formatText(_('任务完成，收到警告。%s'), warnings.join(' · ')) : _('任务完成。');
 					modal.closeButton.setAttribute('data-reload', 'true');
 				}
 				modal.cancelButton.disabled = true;
 				modal.resultOutput.textContent = JSON.stringify(finalResult, null, 2);
+				return finalLogs;
 			}).catch(function(err) {
-				window.clearInterval(timer);
-				if (!timer)
+				var finalLogs = logs && logs.finish();
+				if (!logs)
 					modal.logOutput.textContent = _('任务未启动。');
 
-				return (timer ? updateLogs() : Promise.resolve()).then(function() {
-					modal.statusLine.textContent = formatText(_('任务失败：%s'), err.message || String(err));
-					modal.resultOutput.textContent = JSON.stringify({ ok: false, message: err.message || String(err) }, null, 2);
-					modal.cancelButton.disabled = true;
-				});
+				modal.statusLine.textContent = formatText(_('任务失败：%s'), err.message || String(err));
+				modal.resultOutput.textContent = JSON.stringify({ ok: false, message: err.message || String(err) }, null, 2);
+				modal.cancelButton.disabled = true;
+				return finalLogs;
 			}).finally(function() {
 				button.disabled = false;
 				button.removeAttribute('aria-busy');
@@ -280,21 +291,6 @@ function requireSubscriptionUrls() {
 		throw new Error(_('请至少输入一个订阅 URI。'));
 
 	return uris;
-}
-
-function deferAfterPaint(fn, delay) {
-	var run = function() {
-		window.setTimeout(fn, delay || 0);
-	};
-
-	if (window.requestAnimationFrame) {
-		window.requestAnimationFrame(function() {
-			window.requestAnimationFrame(run);
-		});
-	}
-	else {
-		window.setTimeout(run, delay || 0);
-	}
 }
 
 function setSubscriptionLoadStatus(text, isError) {
@@ -328,6 +324,7 @@ function formatEpoch(value) {
 }
 
 function scheduleStatusText(result) {
+	var schedule = result && result.schedule;
 	var lastRun = result && result.last_run;
 	var runtime = result && result.runtime;
 	var lines = [];
@@ -339,17 +336,302 @@ function scheduleStatusText(result) {
 	else
 		lines.push(_('尚未执行订阅定时更新。'));
 
-	if (runtime && runtime.running)
-		lines.push(formatText(_('下次执行：%s'), formatEpoch(runtime.next_run_at)));
+	if (schedule && schedule.enabled) {
+		if (runtime && runtime.running && runtime.update_hour === schedule.update_hour)
+			lines.push(formatText(_('下次执行：%s'), formatEpoch(runtime.next_run_at)));
+		else
+			lines.push(_('暂未读取到下次执行时间。'));
+	}
 	return lines.join('\n');
+}
+
+function readPoolCapability() {
+	return callPoolCapabilityGet().catch(function(err) { return { ok: false, message: err.message }; });
+}
+
+function readPoolSchedule() {
+	return callPoolScheduleGet().catch(function(err) { return { ok: false, message: err.message }; });
+}
+
+function readPoolTask() {
+	return callTaskStatus().catch(function() { return null; });
+}
+
+function poolTaskIsRunning(task) {
+	return task && task.ok === true && task.task === 'pool_capability' && task.running === true && task.task_id;
+}
+
+async function startPoolCapabilityTask(enabled) {
+	var result, requestError;
+	try {
+		result = await callPoolCapabilitySetAsync(enabled);
+	} catch (err) {
+		requestError = err;
+	}
+	if (result && result.ok === true && result.task_id)
+		return result;
+	if (requestError || (result && result.code === 'task_locked')) {
+		var task = await readPoolTask();
+		if (poolTaskIsRunning(task))
+			return task;
+	}
+	throw requestError || new Error(result && (result.message || result.code) || _('无法提交线路池设置。'));
+}
+
+function poolCapabilityAvailable(capability) {
+	return capability && capability.ok === true && capability.status && typeof capability.status.enabled === 'boolean';
+}
+
+function poolTaskInProgressText(enabled) {
+	if (enabled === true)
+		return _('正在后台进行首次线路池筛选，完成后自动应用。可以离开本页。');
+	if (enabled === false)
+		return _('正在后台关闭线路池。可以离开本页。');
+	return _('正在后台应用线路池设置。可以离开本页。');
+}
+
+function poolCapabilityStatusText(capability, result, error) {
+	var state = poolCapabilityAvailable(capability) ?
+		(capability.status.enabled ? _('线路池已启用。') : _('线路池已关闭。')) :
+		(capability && capability.message || _('暂时无法读取线路池状态。'));
+	if (error || (result && result.ok === false))
+		return formatText(_('切换线路池失败：%s'), error || result.message || result.code || _('未知错误')) + ' ' + state;
+	if (result && result.schedule_applied === false)
+		return state + ' ' + _('定时更新服务未能同步。');
+	return state;
+}
+
+async function waitForPoolTask(taskId, showProgress, taskName) {
+	showProgress(true);
+	while (true) {
+		var task = await readPoolTask();
+		var readable = task && task.ok === true;
+		if (readable) {
+			if (task.task !== (taskName || 'pool_capability') || task.task_id !== taskId)
+				return null;
+			if (task.done === true)
+				return task.result;
+		}
+		showProgress(readable);
+		await new Promise(function(resolve) { window.setTimeout(resolve, 1000); });
+	}
+}
+
+function renderPoolCapability(capability, task, refreshSchedule, scheduleInfo) {
+	var available = poolCapabilityAvailable(capability);
+	var confirmedEnabled = !!available && capability.status.enabled;
+	var toggle = E('input', {
+		'id': 'localclash-pool-capability-enabled',
+		'type': 'checkbox',
+		'role': 'switch',
+		'aria-describedby': 'localclash-pool-capability-help',
+		'checked': confirmedEnabled ? '' : null,
+		'disabled': available ? null : '',
+		'change': function() {
+			if (!toggle.disabled)
+				return applySetting(toggle.checked);
+		}
+	});
+	var poolTask = task && task.task === 'pool_capability' ? task : null;
+	var status = E('p', {
+		'id': 'localclash-pool-capability-status',
+		'class': 'localclash-schedule-status',
+		'role': 'status'
+	}, [ poolCapabilityStatusText(capability, poolTask && poolTask.result) ]);
+
+	async function applySetting(requested, existingTask) {
+		toggle.disabled = true;
+		toggle.setAttribute('aria-busy', 'true');
+		if (typeof requested === 'boolean')
+			toggle.checked = requested;
+
+		var result, error;
+		try {
+			if (!existingTask) {
+				status.textContent = _('正在提交线路池设置…');
+				existingTask = await startPoolCapabilityTask(requested);
+			}
+			if (typeof existingTask.requested_enabled === 'boolean') {
+				requested = existingTask.requested_enabled;
+				toggle.checked = requested;
+			}
+			var runningText = poolTaskInProgressText(requested);
+			result = await waitForPoolTask(existingTask.task_id, function(connected) {
+				var text = connected ? runningText : _('暂时无法读取线路池任务进度。可以离开本页，稍后回来查看。');
+				if (status.textContent !== text)
+					status.textContent = text;
+			});
+		} catch (err) {
+			error = err.message || String(err);
+		}
+
+		var updated = await readPoolCapability();
+		var readable = poolCapabilityAvailable(updated);
+		if (readable)
+			confirmedEnabled = updated.status.enabled;
+		if (!error && readable && typeof requested === 'boolean' && confirmedEnabled !== requested && (!result || result.ok === true))
+			error = _('路由器尚未确认本次切换。');
+		toggle.checked = confirmedEnabled;
+		toggle.disabled = !readable;
+		toggle.removeAttribute('aria-busy');
+		status.textContent = poolCapabilityStatusText(updated, result, error);
+		return refreshSchedule(updated);
+	}
+
+	if (poolTaskIsRunning(poolTask))
+		applySetting(poolTask.requested_enabled, poolTask);
+
+	return E('div', { 'class': 'cbi-section localclash-section' }, [
+		E('h3', {}, [ _('线路池') ]),
+		E('p', { 'id': 'localclash-pool-capability-help' }, [ scheduleInfo && scheduleInfo.communication_test_protocol >= 1 ? _('启用时，为 ChatGPT 地区优先组和 SMTP 支持出口执行专用通信测试，完成后自动应用，可以离开本页。「自动选择」始终由 Mihomo 从全部可选订阅出口中选路。关闭后，服务资格专用组暂停。') : _('启用时，路由器会在后台为「⚡ 自动选择」、「ChatGPT 美國優先」和「ChatGPT 台灣優先」进行首次线路筛选。完成后自动应用，可以离开本页。关闭后，「自动选择」使用全部可选订阅线路，服务资格专用组暂停。') ]),
+		E('label', { 'class': 'localclash-pool-switch', 'for': toggle.id }, [
+			toggle,
+			E('span', { 'class': 'localclash-pool-switch-track', 'aria-hidden': 'true' }),
+			E('span', {}, [ _('启用线路池') ])
+		]),
+		status
+	]);
+}
+
+function poolScheduleStatusText(result, capability) {
+	if (!result || result.ok !== true)
+		return result && result.message || _('暂时无法读取线路池定时更新设置。');
+
+	var lines = [];
+	if (!result.available)
+		lines.push(_('更新 localClash 核心和基础资产后即可启用。'));
+	var paused = poolCapabilityAvailable(capability) && !capability.status.enabled;
+	if (paused && result.schedule.enabled)
+		lines.push(_('定时更新已暂停，重新启用线路池后恢复。'));
+	if (result.last_run_at) {
+		lines.push(formatText(_('上次执行于 %s'), result.last_run_at));
+		lines.push(result.outcome === 'error' ? _('上次更新未全部完成，请查看路由器系统日志。') : _('上次更新成功。'));
+	}
+	if (!paused && result.schedule.enabled && result.schedule.enhanced_filter &&
+		typeof result.bulk_measured === 'number' && typeof result.bulk_reserves === 'number')
+		lines.push(formatText(_('大流量优选上次筛选：实测达标 %s 个，候补出口 %s 个。'), result.bulk_measured, result.bulk_reserves));
+	if (result.next_run_at)
+		lines.push(formatText(_('预计下次于 %s 执行'), result.next_run_at));
+	else if (result.schedule.enabled && result.available && !paused)
+		lines.push(_('当前未读取到下次执行时间。'));
+	return lines.join('\n');
+}
+
+function renderPoolSchedule(result, capability, task) {
+	var schedule = result && result.schedule || {};
+	var enabled = E('input', {
+		'id': 'localclash-pool-schedule-enabled',
+		'type': 'checkbox',
+		'checked': schedule.enabled === true ? '' : null,
+		'disabled': result && (result.available || schedule.enabled) ? null : ''
+	});
+	var enhancedFilter = E('input', {
+		'id': 'localclash-pool-enhanced-filter',
+		'type': 'checkbox',
+		'checked': schedule.enhanced_filter === true ? '' : null,
+		'disabled': result && (result.enhanced_filter_available || schedule.enhanced_filter) ? null : ''
+	});
+	var options = [
+		[ '5m', _('5 分钟') ],
+		[ '15m', _('15 分钟') ],
+		[ '30m', _('30 分钟') ],
+		[ '1h', _('1 小时') ],
+		[ 'daily-08', _('每天 08:00') ]
+	];
+	var period = E('select', { 'id': 'localclash-pool-schedule-period', 'class': 'cbi-input-select' },
+		options.map(function(option) {
+			return E('option', {
+				'value': option[0],
+				'selected': (schedule.period || '15m') === option[0] ? '' : null
+			}, [ option[1] ]);
+		}));
+	var status = E('pre', { 'id': 'localclash-pool-schedule-status', 'class': 'localclash-schedule-status', 'aria-live': 'polite' }, [ poolScheduleStatusText(result, capability) ]);
+	var statusRevision = 0;
+
+	var save = E('button', {
+		'type': 'button',
+		'class': 'btn cbi-button cbi-button-save localclash-button',
+		'click': function() { return applySchedule(); }
+	}, [ _('保存线路池定时设置') ]);
+
+	async function applySchedule(existingTask) {
+		if (save.disabled)
+			return;
+		save.disabled = true;
+		statusRevision++;
+		try {
+			var started = existingTask || await callPoolScheduleSet(enabled.checked, period.value, enhancedFilter.checked);
+			if (!started || !started.ok || !started.task_id)
+				throw new Error(started && started.message || _('无法保存线路池定时更新设置。'));
+			var updated = await waitForPoolTask(started.task_id, function(connected) {
+				status.textContent = connected ? _('正在后台应用线路池定时设置，可以离开本页。') : _('正在重新连接路由器。');
+			}, 'pool_schedule');
+			if (!updated || !updated.ok)
+				throw new Error(updated && updated.message || _('无法确认线路池定时设置已应用。'));
+			enabled.checked = updated.schedule.enabled;
+			period.value = updated.schedule.period;
+			enhancedFilter.checked = updated.schedule.enhanced_filter === true;
+			enhancedFilter.disabled = !updated.enhanced_filter_available && !enhancedFilter.checked;
+			enabled.disabled = !updated.available && !enabled.checked;
+			status.textContent = [ _('线路池定时设置已保存。'), poolScheduleStatusText(updated, capability) ].join('\n');
+		} catch (err) {
+			status.textContent = formatText(_('保存线路池定时设置失败（%s）'), err.message || String(err));
+		} finally {
+			save.disabled = false;
+		}
+	}
+
+	if (task && task.task === 'pool_schedule' && task.running && task.task_id)
+		applySchedule(task);
+
+	var section = E('div', { 'class': 'cbi-section localclash-section' }, [
+		E('h3', {}, [ _('线路池定时更新') ]),
+		E('p', {}, [ _('线路池启用时按所选周期复检。每天 08:00 按路由器本地时间执行。') ]),
+		E('div', { 'class': 'localclash-schedule-grid' }, [
+			E('label', { 'class': 'localclash-schedule-enabled', 'for': enabled.id }, [
+				enabled, E('span', {}, [ _('启用线路池定时更新') ])
+			]),
+			E('label', { 'class': 'localclash-schedule-hour', 'for': period.id }, [
+				E('span', {}, [ _('更新周期') ]), period
+			])
+		]),
+		E('label', { 'class': 'localclash-schedule-enabled', 'for': enhancedFilter.id }, [
+			enhancedFilter, E('span', {}, [ _('篩選增強') ])
+		]),
+		E('p', { 'id': 'localclash-pool-enhanced-help' }, [ result && result.communication_test_protocol >= 1 ? _('增强筛选要求 ChatGPT 支持地区及完整的 SSE、WebSocket 通信。每轮先重新测试历史合格出口，再补充其他候选；交付的每条线路都须本轮通过测试。默认每项测试总额为 15 分钟，更新周期另行计算。') : result && result.smtp_pool ? _('增强筛选会检查 Ubuntu 更新与安全更新索引、TMDB 封面和 Microsoft 连通性。') : _('保存订阅时使用基础筛选。启用后，自动池定时重筛会追加 SMTP STARTTLS、Ubuntu 更新与安全更新索引、TMDB 封面和 Microsoft 连通性检查。') ]),
+		result && result.smtp_pool ? E('p', {}, [ _('默认模板中的「📧 SMTP」用于 smtp.gmail.com 的 TCP 587 连接。启用线路池后可选择「📮 SMTP 支持出口」，优先使用通过 STARTTLS 检查的线路。') ]) : null,
+		result && result.youtube_bulk === true ? E('p', {}, [ _('启用增强筛选后，YouTube 可选择「📦 大流量优选」。优先使用连续下载稳定的节点，合格数量不足时保留候补出口。具体保底策略由已安装的 Core 版本决定。每个完整测试下载 6 MiB 视频。') ]) : null,
+		result && result.enhanced_chatgpt_streaming === true ? E('p', {}, [ _('「ChatGPT 美國優先」与「ChatGPT 台灣優先」分别使用各自的地区优先策略。定时重筛也会通过公开测试服务检查 SSE 和 WebSocket。每次重筛最多检测三轮，至少两轮的两项检查都完成后入池。') ]) : null,
+		result && !result.enhanced_filter_available ? E('p', {}, [ _('更新 localClash 基础资产后可启用篩選增強。') ]) : null,
+		status,
+		actionRow([ save ])
+	].filter(Boolean));
+	return {
+		section: section,
+		refresh: function(updatedCapability) {
+			capability = updatedCapability;
+			var revision = ++statusRevision;
+			return readPoolSchedule().then(function(updated) {
+				if (revision === statusRevision)
+					status.textContent = poolScheduleStatusText(updated, capability);
+			});
+		}
+	};
 }
 
 return view.extend({
 	load: function() {
-		return callSubscriptionScheduleGet();
+		return Promise.all([
+			callSubscriptionScheduleGet(),
+			readPoolSchedule(),
+			readPoolCapability(),
+			readPoolTask()
+		]);
 	},
 
-	render: function(scheduleResult) {
+	render: function(data) {
+		var scheduleResult = data[0];
+		var poolSchedule = renderPoolSchedule(data[1], data[2], data[3]);
 		var schedule = scheduleResult && scheduleResult.schedule || {};
 		var selectedHour = Number(schedule.update_hour);
 		var hourOptions = [];
@@ -372,12 +654,12 @@ return view.extend({
 			'id': 'localclash-subscription-schedule-status',
 			'class': 'localclash-schedule-status'
 		}, [ scheduleStatusText(scheduleResult) ]);
-		deferAfterPaint(refreshSubscriptionInput, 600);
+		window.setTimeout(refreshSubscriptionInput, 0);
 
 		return E('div', { 'class': 'cbi-map localclash-view localclash-subscription' }, [
 			localclashStyle.stylesheet(),
 			E('h2', {}, [ _('订阅') ]),
-			E('div', { 'class': 'cbi-map-descr' }, [ _('管理订阅来源与每日自动更新。') ]),
+			E('div', { 'class': 'cbi-map-descr' }, [ _('管理订阅来源、订阅自动更新与线路池定时更新。') ]),
 			E('div', { 'class': 'cbi-section localclash-section' }, [
 				E('h3', {}, [ _('订阅来源') ]),
 					E('textarea', {
@@ -427,10 +709,13 @@ return view.extend({
 									return;
 								}
 								button.disabled = true;
-								callSubscriptionScheduleSet(scheduleEnabled.checked, updateHour).then(function() {
-									return callSubscriptionScheduleGet();
-								}).then(function(updated) {
-									scheduleStatus.textContent = scheduleStatusText(updated);
+								return callSubscriptionScheduleSet(scheduleEnabled.checked, updateHour).then(function(updated) {
+									if (!updated || updated.ok !== true)
+										throw new Error(updated && (updated.message || updated.code) || _('未知错误'));
+									scheduleStatus.textContent = [
+										updated.summary || _('订阅定时更新配置已保存。'),
+										scheduleStatusText(updated)
+									].join('\n');
 								}).catch(function(err) {
 									scheduleStatus.textContent = formatText(_('保存定时更新设置失败：%s'), err.message || String(err));
 								}).finally(function() {
@@ -442,7 +727,9 @@ return view.extend({
 							return callSubscriptionScheduleRunNow();
 						})
 					])
-				])
+				]),
+				renderPoolCapability(data[2], data[3], poolSchedule.refresh, data[1]),
+				poolSchedule.section
 			]);
 	}
 });

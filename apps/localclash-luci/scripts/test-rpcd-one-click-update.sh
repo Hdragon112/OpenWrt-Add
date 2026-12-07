@@ -90,6 +90,9 @@ case "$expr" in
 	@.changed)
 		json_bool changed
 		;;
+	@.status.staged_core)
+		printf '%s\n' "$content" | sed -n 's/.*"staged_core"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p'
+		;;
 	@.luci.changed)
 		printf '%s\n' "$content" | grep -q '"luci"[[:space:]]*:[[:space:]]*{[^}]*"changed"[[:space:]]*:[[:space:]]*true' && printf 'true\n' || printf 'false\n'
 		;;
@@ -111,11 +114,17 @@ case "$expr" in
 	@.custom_sites.direct_count)
 		printf '%s\n' "$content" | sed -n 's/.*"direct_count"[[:space:]]*:[[:space:]]*\([0-9][0-9]*\).*/\1/p'
 		;;
+	@.custom_sites.reject_count)
+		printf '%s\n' "$content" | sed -n 's/.*"reject_count"[[:space:]]*:[[:space:]]*\([0-9][0-9]*\).*/\1/p'
+		;;
 	@.custom_sites.proxy_sha256)
 		printf '%s\n' "$content" | sed -n 's/.*"proxy_sha256"[[:space:]]*:[[:space:]]*"\([0-9a-f]*\)".*/\1/p'
 		;;
 	@.custom_sites.direct_sha256)
 		printf '%s\n' "$content" | sed -n 's/.*"direct_sha256"[[:space:]]*:[[:space:]]*"\([0-9a-f]*\)".*/\1/p'
+		;;
+	@.custom_sites.reject_sha256)
+		printf '%s\n' "$content" | sed -n 's/.*"reject_sha256"[[:space:]]*:[[:space:]]*"\([0-9a-f]*\)".*/\1/p'
 		;;
 	@.status.configured)
 		json_bool configured
@@ -165,7 +174,7 @@ TAKEOVER_LOG_LOCK_DIR="${tmp_dir}/takeover-events.lock"
 TAKEOVER_REPAIR_TICKET="${tmp_dir}/takeover/repair-ticket"
 TAKEOVER_STATE_STATUS="${tmp_dir}/takeover/status"
 TASK_STEP_TIMEOUT=0
-mkdir -p "$STATE_DIR"
+mkdir -p "$STATE_DIR/.runtime"
 
 trace() {
 	printf '%s\n' "$1" >> "${tmp_dir}/trace"
@@ -218,6 +227,32 @@ clear_task_input() {
 core_installed() {
 	return 0
 }
+
+(
+	prefer_mihomo_update=1
+	url='https://github.com/example/package'
+	out="$tmp_dir/verified-package"
+	expected="$(printf package | sha256sum | cut -d ' ' -f 1)"
+	fetch_single_url() {
+		printf '%s %s\n' "${3:-ordinary}" "$1" >> "$tmp_dir/fetch-order"
+		case "${3:-ordinary}" in
+			mihomo) printf '%s' "$proxied" > "$2" ;;
+			ordinary) printf package > "$2" ;;
+		esac
+	}
+	github_download_candidates() { printf 'https://mirror.example/package\n'; }
+	for proxied in package corrupt; do
+		: > "$tmp_dir/fetch-order"
+		fetch_url_verified_direct_first "$url" "$out" "$expected" || fail_test "preferred verified fetch failed"
+		[ "$(cat "$out")" = package ] || fail_test "incorrect package committed"
+		[ "$(head -1 "$tmp_dir/fetch-order")" = "mihomo $url" ] || fail_test "original URL did not use Mihomo first"
+		if [ "$proxied" = corrupt ]; then
+			grep -qx 'ordinary https://mirror.example/package' "$tmp_dir/fetch-order" || fail_test "bad checksum did not use independent mirror"
+		else
+			[ "$(wc -l < "$tmp_dir/fetch-order" | tr -d ' ')" = 1 ] || fail_test "verified proxy response made an extra request"
+		fi
+	done
+)
 
 mihomo_core_installed() {
 	trace "mihomo_core_installed"
@@ -289,8 +324,22 @@ takeover_apply() {
 	printf '{"ok":true,"changed":true,"summary":"takeover applied"}\n'
 }
 
+assert_material_core() {
+	local candidate
+	candidate="${LOCALCLASH_STAGED_MIHOMO:-}"
+	if [ "${MOCK_INITIAL_RUNTIME_STOPPED:-0}" = "1" ] || [ "${MOCK_MIHOMO_UNCHANGED:-0}" = "1" ]; then
+		[ -z "$candidate" ] || fail_test "unexpected staged executable at $*"
+	else
+		[ "$candidate" = "$(cat "${tmp_dir}/staged-core")" ] && [ -f "$candidate" ] || fail_test "missing staged executable at $*"
+	fi
+}
+
 call_core() {
-	trace "call_core $*"
+	if [ "$1 ${2:-} ${3:-} ${4:-}" = "component update mihomo --stage-dir" ]; then
+		trace 'call_core component update mihomo --stage-dir <stage> --json'
+	else
+		trace "call_core $*"
+	fi
 	case "$*" in
 		"runtime status --json")
 			if [ "${MOCK_INITIAL_RUNTIME_STOPPED:-0}" = "1" ]; then
@@ -302,7 +351,12 @@ call_core() {
 		"takeover status --json")
 			printf '{"status":{"effective":true,"runtime_running":true,"profile_mode":"router"}}\n'
 			;;
-		"component update mihomo --json")
+		"component update mihomo --json"|component\ update\ mihomo\ --stage-dir\ *\ --json)
+			if [ "${MOCK_INITIAL_RUNTIME_STOPPED:-0}" = "1" ]; then
+				[ "$4" = "--json" ] || fail_test "stopped runtime should install immediately"
+			else
+				[ "$4" = "--stage-dir" ] || fail_test "running runtime should stage the candidate"
+			fi
 			if [ "${MOCK_MIHOMO_UPDATE_FAIL:-0}" = "1" ]; then
 				printf '{"ok":false,"code":"mihomo_download_failed","message":"download unavailable"}\n'
 				return 1
@@ -310,6 +364,11 @@ call_core() {
 				printf '{"ok":true,"changed":false,"summary":"mihomo already current"}\n'
 			elif [ "${MOCK_MIHOMO_CHANGED_MISSING:-0}" = "1" ]; then
 				printf '{"ok":true,"summary":"mihomo updated"}\n'
+			elif [ "$4" = "--stage-dir" ]; then
+				local candidate="$5/lc-mihomo-smart"
+				: > "$candidate"
+				printf '%s\n' "$candidate" > "${tmp_dir}/staged-core"
+				printf '{"ok":true,"changed":true,"status":{"staged_core":"%s"}}\n' "$candidate"
 			else
 				printf '{"ok":true,"changed":true,"summary":"mihomo updated"}\n'
 			fi
@@ -319,22 +378,27 @@ call_core() {
 			;;
 		"custom-sites list --json")
 			if [ "${MOCK_CUSTOM_SITES_INVALID:-0}" = "1" ]; then
-				printf '{"ok":true,"custom_sites":{"initialized":true,"proxy":[],"direct":[],"proxy_count":1,"direct_count":1}}\n'
+				printf '{"ok":true,"custom_sites":{"initialized":true,"proxy":[],"direct":[],"reject":[],"proxy_count":1,"direct_count":1}}\n'
 				return 0
 			fi
 			custom_sites_read_count="$(cat "${tmp_dir}/custom-sites-read-count" 2>/dev/null || printf '0')"
 			custom_sites_read_count=$((custom_sites_read_count + 1))
 			printf '%s\n' "$custom_sites_read_count" > "${tmp_dir}/custom-sites-read-count"
 			if [ "${MOCK_CUSTOM_SITES_CHANGED_AFTER_SYNC:-0}" = "1" ] && [ "$custom_sites_read_count" -gt 1 ]; then
-				printf '{"ok":true,"custom_sites":{"initialized":true,"proxy":[],"direct":[],"proxy_count":2,"direct_count":1,"proxy_sha256":"%064d","direct_sha256":"%064d"}}\n' 3 2
-			else
+				printf '{"ok":true,"custom_sites":{"initialized":true,"proxy":[],"direct":[],"reject":[],"proxy_count":2,"direct_count":1,"reject_count":1,"proxy_sha256":"%064d","direct_sha256":"%064d","reject_sha256":"%064d"}}\n' 3 2 3
+			elif [ "${MOCK_REJECT_CHANGED_AFTER_SYNC:-0}" = "1" ] && [ "$custom_sites_read_count" -gt 1 ]; then
+				printf '{"ok":true,"custom_sites":{"initialized":true,"proxy":[],"direct":[],"reject":[],"proxy_count":1,"direct_count":1,"reject_count":1,"proxy_sha256":"%064d","direct_sha256":"%064d","reject_sha256":"%064d"}}\n' 1 2 4
+			elif [ "${MOCK_REJECT_FIELDS_MISSING:-0}" = "1" ]; then
 				printf '{"ok":true,"custom_sites":{"initialized":true,"proxy":[],"direct":[],"proxy_count":1,"direct_count":1,"proxy_sha256":"%064d","direct_sha256":"%064d"}}\n' 1 2
+			else
+				printf '{"ok":true,"custom_sites":{"initialized":true,"proxy":[],"direct":[],"reject":[],"proxy_count":1,"direct_count":1,"reject_count":1,"proxy_sha256":"%064d","direct_sha256":"%064d","reject_sha256":"%064d"}}\n' 1 2 3
 			fi
 			;;
 		"subscription status --json")
 			printf '{"status":{"configured":true}}\n'
 			;;
 		"subscription refresh --json")
+			assert_material_core "$*"
 			if [ "${MOCK_SUBSCRIPTION_REFRESH_FAIL:-0}" = "1" ]; then
 				printf 'provider timeout\n' >&2
 				printf '{"ok":false,"code":"subscription_fetch_failed","message":"subscription source unavailable"}\n'
@@ -349,6 +413,7 @@ call_core() {
 			printf '{"status":{"runtime_profile":{"mode":"router","core":"smart"}}}\n'
 			;;
 		config\ apply-template\ --input\ *\ --json)
+			assert_material_core "$*"
 			cp "$4" "${tmp_dir}/template-sync-input.json"
 			if [ "${MOCK_TEMPLATE_TRANSACTION_FAIL:-0}" = "1" ]; then
 				printf '{"ok":false,"code":"command_failed","message":"material transaction failed and prior state was restored: capability probe failed"}\n'
@@ -369,6 +434,7 @@ call_core() {
 			fi
 			;;
 		"mihomo config-test --json")
+			assert_material_core "$*"
 			if [ "${MOCK_CONFIG_TEST_FAIL:-0}" = "1" ]; then
 				printf '{"ok":false,"code":"mihomo_config_invalid","message":"candidate config invalid"}\n'
 				return 1
@@ -376,6 +442,7 @@ call_core() {
 			printf '{"ok":true,"changed":false,"summary":"config valid"}\n'
 			;;
 		"runtime restart --strategy process_restart --json"|"runtime restart --strategy hot_reload --json")
+			assert_material_core "$*"
 			printf '{"ok":true,"changed":true,"summary":"runtime restarted"}\n'
 			;;
 		*)
@@ -386,6 +453,7 @@ call_core() {
 }
 
 call_takeover() {
+	[ -z "${LOCALCLASH_STAGED_MIHOMO:-}" ] || fail_test "takeover must observe the installed runtime"
 	trace "call_takeover $*"
 	case "$*" in
 		"status --json")
@@ -454,7 +522,7 @@ luci_update
 one_click_update_reexec
 bootstrap_core
 service_status
-call_core component update mihomo --json
+call_core component update mihomo --stage-dir <stage> --json
 call_core component update dashboard --json
 call_core subscription status --json
 call_core subscription refresh --json
@@ -471,6 +539,7 @@ EOF
 if ! diff -u "$expected" "${tmp_dir}/trace"; then
 	fail_test "one-click update order mismatch"
 fi
+[ ! -e "$(cat "${tmp_dir}/staged-core")" ] || fail_test "successful update left a staged executable"
 grep -q 'dnsqualify' "${tmp_dir}/trace" && fail_test "retired dnsqualify step remained in one-click trace"
 grep -q 'custom-sites list' "${tmp_dir}/trace" && fail_test "unchecked policy sync must not read custom-site preservation snapshots"
 
@@ -591,7 +660,7 @@ luci_update
 one_click_update_reexec
 bootstrap_core
 service_status
-call_core component update mihomo --json
+call_core component update mihomo --stage-dir <stage> --json
 call_core component update dashboard --json
 call_core subscription status --json
 call_core subscription refresh --json
@@ -602,6 +671,7 @@ if ! diff -u "$expected" "${tmp_dir}/trace"; then
 	fail_test "subscription refresh failure boundary mismatch"
 fi
 grep -q '^call_core runtime restart ' "${tmp_dir}/trace" && fail_test "subscription refresh failure restarted Mihomo before all materials were ready"
+[ ! -e "$(cat "${tmp_dir}/staged-core")" ] || fail_test "subscription failure left a staged executable"
 
 : > "${tmp_dir}/trace"
 rm -f "${tmp_dir}/takeover-status-count" "${tmp_dir}/takeover-recovered"
@@ -716,6 +786,8 @@ printf '%s\n' "$result" | grep -q '"policy_template_sync"' || fail_test "policy 
 printf '%s\n' "$result" | grep -q '"custom_sites_preservation":{"verified":true' || fail_test "custom-site preservation evidence missing: ${result}"
 printf '%s\n' "$result" | grep -q '"proxy_count":1' || fail_test "custom-site proxy count evidence missing: ${result}"
 printf '%s\n' "$result" | grep -q '"direct_count":1' || fail_test "custom-site direct count evidence missing: ${result}"
+printf '%s\n' "$result" | grep -q '"reject_count":1' || fail_test "custom-site reject count evidence missing: ${result}"
+printf '%s\n' "$result" | grep -q '"reject_sha256"' || fail_test "custom-site reject hash evidence missing: ${result}"
 grep -q '"sync_default_policy":true' "${STATE_DIR}/luci-preferences.json" || fail_test "one-click run did not persist true sync preference"
 grep -q '"reset_patches":[[:space:]]*true' "${tmp_dir}/template-sync-input.json" || fail_test "template sync did not request a complete patch reset"
 grep -q '"refresh_subscription":[[:space:]]*true' "${tmp_dir}/template-sync-input.json" || fail_test "template sync did not request an atomic subscription refresh"
@@ -730,7 +802,7 @@ luci_update
 one_click_update_reexec
 bootstrap_core
 service_status
-call_core component update mihomo --json
+call_core component update mihomo --stage-dir <stage> --json
 call_core component update dashboard --json
 call_core subscription status --json
 call_core custom-sites list --json
@@ -762,6 +834,23 @@ unset MOCK_CUSTOM_SITES_CHANGED_AFTER_SYNC
 assert_json "$result"
 [ "$result_rc" -ne 0 ] || fail_test "changed custom-site snapshot returned success"
 printf '%s\n' "$result" | grep -q '"code":"custom_sites_preservation_failed"' || fail_test "custom-site preservation mismatch was not explicit: ${result}"
+
+for reject_case in MOCK_REJECT_CHANGED_AFTER_SYNC MOCK_REJECT_FIELDS_MISSING; do
+	: > "${tmp_dir}/trace"
+	rm -f "${tmp_dir}/custom-sites-read-count"
+	set_task_input '{"version":1,"sync_default_policy":true}'
+	export "$reject_case=1"
+	capture_one_click_update
+	clear_task_input
+	unset "$reject_case"
+	assert_json "$result"
+	[ "$result_rc" -ne 0 ] || fail_test "$reject_case returned success"
+	case "$reject_case" in
+		MOCK_REJECT_CHANGED_AFTER_SYNC) expected_code=custom_sites_preservation_failed ;;
+		MOCK_REJECT_FIELDS_MISSING) expected_code=custom_sites_preservation_snapshot_invalid ;;
+	esac
+	printf '%s\n' "$result" | grep -q "\"code\":\"$expected_code\"" || fail_test "$reject_case was not explicit: ${result}"
+done
 
 : > "${tmp_dir}/trace"
 rm -f "${tmp_dir}/custom-sites-read-count"
@@ -863,7 +952,12 @@ for runtime_stopped in 0 1; do
 					if [ "$luci_changed" = true ]; then
 						printf 'one_click_update_reexec\n'
 					fi
-					printf 'bootstrap_core\nservice_status\ncall_core component update mihomo --json\n'
+					printf 'bootstrap_core\nservice_status\n'
+					if [ "$runtime_stopped" = 0 ]; then
+						printf 'call_core component update mihomo --stage-dir <stage> --json\n'
+					else
+						printf 'call_core component update mihomo --json\n'
+					fi
 				} > "$expected"
 				if ! diff -u "$expected" "${tmp_dir}/trace"; then
 					fail_test "download failure reached downstream operations (stopped=${runtime_stopped}, disk=${disk_core_present}, policy=${sync_default_policy}, luci_changed=${luci_changed})"
@@ -898,5 +992,6 @@ assert_json "$result"
 [ "$result_rc" -ne 0 ] || fail_test "invalid final Mihomo material returned success"
 printf '%s\n' "$result" | grep -q '"code":"mihomo_config_invalid"' || fail_test "final material validation failure was not preserved: ${result}"
 grep -q '^call_core runtime restart ' "${tmp_dir}/trace" && fail_test "invalid final Mihomo material restarted the runtime"
+[ ! -e "$(cat "${tmp_dir}/staged-core")" ] || fail_test "final validation failure left a staged executable"
 
 printf 'rpcd one-click update tests passed\n'

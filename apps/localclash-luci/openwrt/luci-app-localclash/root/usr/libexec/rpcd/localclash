@@ -6,17 +6,20 @@ DNS_GUARD="${LOCALCLASH_DNS_GUARD:-/usr/libexec/localclash/dns-guard}"
 STATE_DIR="${LOCALCLASH_STATE_DIR:-/root/localclash}"
 SERVICE="/etc/init.d/localclash-mcp"
 SUBSCRIPTION_SCHEDULER_SERVICE="${LOCALCLASH_SUBSCRIPTION_SCHEDULER_SERVICE:-/etc/init.d/localclash-subscription-scheduler}"
+POOL_SCHEDULER_SERVICE="${LOCALCLASH_POOL_SCHEDULER_SERVICE:-/etc/init.d/localclash-pool-scheduler}"
 RPCD_SERVICE="${LOCALCLASH_RPCD_SERVICE:-/etc/init.d/rpcd}"
 LUCI_RPCD_RELOAD_REQUIRED="${LOCALCLASH_LUCI_RPCD_RELOAD_REQUIRED:-/tmp/localclash-update/rpcd-reload-required}"
 LUCI_SUBSCRIPTION_SCHEDULER_RESTART_REQUIRED="${LOCALCLASH_SUBSCRIPTION_SCHEDULER_RESTART_REQUIRED:-/tmp/localclash-update/subscription-scheduler-restart-required}"
 LOG="/tmp/localclash-helper.log"
 TAKEOVER_LOG="${LOCALCLASH_TAKEOVER_LOG:-$STATE_DIR/logs/takeover-events.jsonl}"
+TAKEOVER_LAST_FAILURE="${LOCALCLASH_TAKEOVER_LAST_FAILURE:-}"
 TAKEOVER_LOG_MAX_BYTES="${LOCALCLASH_TAKEOVER_LOG_MAX_BYTES:-262144}"
 TAKEOVER_LOG_KEEP_BYTES="${LOCALCLASH_TAKEOVER_LOG_KEEP_BYTES:-131072}"
 TAKEOVER_LOG_LOCK_DIR="${LOCALCLASH_TAKEOVER_LOG_LOCK_DIR:-/tmp/localclash-takeover-events.lock}"
 BOOT_ID_FILE="${LOCALCLASH_BOOT_ID_FILE:-/proc/sys/kernel/random/boot_id}"
 LOCK_DIR="/tmp/localclash-helper.lock"
 UPDATE_CHECK_LOCK_BASE="${LOCALCLASH_UPDATE_CHECK_LOCK_BASE:-/tmp/localclash-update-check}"
+UPDATE_CHECK_DIR="${LOCALCLASH_UPDATE_CHECK_DIR:-/var/run/localclash-update-checks}"
 TASK_STATUS="/tmp/localclash-task-status.json"
 TASK_RESULT="/tmp/localclash-task-result.json"
 TASK_INPUT="/tmp/localclash-task-input.json"
@@ -195,6 +198,53 @@ takeover_error_log_fields() {
 	message="$(jsonfilter -i "$path" -e '@.message' 2>/dev/null || true)"
 	message="$(printf '%s' "$message" | redact_diagnostic_stream | cut -c1-240)"
 	printf '%s\n%s\n' "${code:-unknown}" "${message:-unavailable}"
+}
+
+# Keep the original failing result independently of subsequent hotplug events
+# and cleanup. This records evidence only; it never changes recovery policy.
+takeover_record_failure() {
+	local source stage rc result tmp valid failure_path evidence_dir runtime_rc runtime_dir runtime_log supervised_log
+	source="$1"
+	stage="$2"
+	rc="$3"
+	result="$4"
+	failure_path="${TAKEOVER_LAST_FAILURE:-$STATE_DIR/logs/takeover-last-failure.json}"
+	tmp="${failure_path}.tmp.$$"
+	valid=false
+	if [ -s "$result" ] && jsonfilter -i "$result" -e '@.ok' >/dev/null 2>&1; then
+		valid=true
+	fi
+	if ! (
+		umask 077
+		mkdir -p "$(dirname "$failure_path")" || exit 1
+		evidence_dir="$(mktemp -d "$(dirname "$failure_path")/.takeover-failure.XXXXXX")" || exit 1
+		if call_core runtime status --json > "$evidence_dir/runtime.json"; then runtime_rc=0; else runtime_rc=$?; fi
+		runtime_dir="$(jsonfilter -i "$evidence_dir/runtime.json" -e '@.status.runtime_dir' 2>/dev/null || true)"
+		runtime_log="$(jsonfilter -i "$evidence_dir/runtime.json" -e '@.status.log_file' 2>/dev/null || true)"
+		if [ -n "$runtime_dir" ]; then
+			supervised_log="$(jsonfilter -i "$runtime_dir/runtime-supervision.json" -e '@.log_path' 2>/dev/null || true)"
+			[ -z "$supervised_log" ] || runtime_log="$supervised_log"
+		fi
+		printf '{"timestamp":"%s","boot_id":"%s","event_id":"%s","source":"%s","stage":"%s","exit_code":%s,"result_json_valid":%s,"result":' \
+			"$(json_escape "$(date -Iseconds)")" "$(json_escape "$(cat "$BOOT_ID_FILE" 2>/dev/null || printf unknown)")" \
+			"$(json_escape "${LOCALCLASH_TAKEOVER_EVENT_ID:-}")" "$(json_escape "$source")" "$(json_escape "$stage")" "$rc" "$valid" > "$tmp" || exit 1
+		if [ "$valid" = true ]; then cat "$result" >> "$tmp"; else printf 'null' >> "$tmp"; fi
+		printf ',"output":' >> "$tmp"
+		file_lines_json "$result" >> "$tmp"
+		printf ',"evidence":{"runtime_status":' >> "$tmp"
+		takeover_file_evidence "$evidence_dir/runtime.json" "$evidence_dir/runtime.copy" 0 "$runtime_rc" >> "$tmp"
+		printf ',"mihomo_log":' >> "$tmp"
+		takeover_file_evidence "$runtime_log" "$evidence_dir/mihomo.copy" 200 >> "$tmp"
+		printf '}}\n' >> "$tmp"
+		mv -f "$tmp" "$failure_path"
+		rc=$?
+		rm -rf "$evidence_dir"
+		exit "$rc"
+	); then
+		rm -f "$tmp"
+		log_line "网络接管诊断：原始失败结果保存失败 path=$failure_path"
+	fi
+	return 0
 }
 
 takeover_skip_enabled() {
@@ -395,6 +445,17 @@ luci_update_sha_url() {
 	jsonfilter -i "$release" -e '@.assets[*].browser_download_url' 2>/dev/null | grep -E "$asset_regex" | head -n 1
 }
 
+luci_update_asset_digest() {
+	local release asset_url asset
+	release="$1"
+	asset_url="$2"
+	jsonfilter -i "$release" -e '@.assets[*]' 2>/dev/null | while IFS= read -r asset; do
+		[ "$(jsonfilter -s "$asset" -e '@.browser_download_url' 2>/dev/null)" = "$asset_url" ] || continue
+		jsonfilter -s "$asset" -e '@.digest' 2>/dev/null || true
+		break
+	done
+}
+
 luci_version_relation() {
 	local manager current target relation
 	manager="$1"
@@ -559,14 +620,16 @@ json_bool_required() {
 }
 
 custom_sites_preservation_fields() {
-	local file ok_value initialized proxy_count direct_count proxy_sha direct_sha
+	local file ok_value initialized proxy_count direct_count reject_count proxy_sha direct_sha reject_sha
 	file="$1"
 	ok_value="$(jsonfilter -i "$file" -e '@.ok' 2>/dev/null || true)"
 	initialized="$(jsonfilter -i "$file" -e '@.custom_sites.initialized' 2>/dev/null || true)"
 	proxy_count="$(jsonfilter -i "$file" -e '@.custom_sites.proxy_count' 2>/dev/null || true)"
 	direct_count="$(jsonfilter -i "$file" -e '@.custom_sites.direct_count' 2>/dev/null || true)"
+	reject_count="$(jsonfilter -i "$file" -e '@.custom_sites.reject_count' 2>/dev/null || true)"
 	proxy_sha="$(jsonfilter -i "$file" -e '@.custom_sites.proxy_sha256' 2>/dev/null || true)"
 	direct_sha="$(jsonfilter -i "$file" -e '@.custom_sites.direct_sha256' 2>/dev/null || true)"
+	reject_sha="$(jsonfilter -i "$file" -e '@.custom_sites.reject_sha256' 2>/dev/null || true)"
 
 	if [ "$ok_value" != "true" ]; then
 		fail_with_details "custom_sites_preservation_snapshot_invalid" "无法确认用户自定义网站列表状态。" '"path":"'"$(json_escape "$file")"'","field":"ok","value":"'"$(json_escape "$ok_value")"'"'
@@ -584,6 +647,10 @@ custom_sites_preservation_fields() {
 		fail_with_details "custom_sites_preservation_snapshot_invalid" "自訂直連網站数量无效。" '"path":"'"$(json_escape "$file")"'","value":"'"$(json_escape "$direct_count")"'"'
 		return 1
 	;; esac
+	case "$reject_count" in ''|*[!0-9]*)
+		fail_with_details "custom_sites_preservation_snapshot_invalid" "自定义禁止访问网站数量无效，请确认 Core 已更新。" '"path":"'"$(json_escape "$file")"'","value":"'"$(json_escape "$reject_count")"'"'
+		return 1
+	;; esac
 	if [ "$initialized" = "true" ]; then
 		if ! printf '%s\n' "$proxy_sha" | grep -Eq '^[0-9a-f]{64}$'; then
 			fail_with_details "custom_sites_preservation_snapshot_invalid" "自訂代理網站 SHA256 无效。" '"path":"'"$(json_escape "$file")"'","value":"'"$(json_escape "$proxy_sha")"'"'
@@ -593,22 +660,44 @@ custom_sites_preservation_fields() {
 			fail_with_details "custom_sites_preservation_snapshot_invalid" "自訂直連網站 SHA256 无效。" '"path":"'"$(json_escape "$file")"'","value":"'"$(json_escape "$direct_sha")"'"'
 			return 1
 		fi
-	elif [ "$proxy_count" != "0" ] || [ "$direct_count" != "0" ] || [ -n "$proxy_sha" ] || [ -n "$direct_sha" ]; then
+		if ! printf '%s\n' "$reject_sha" | grep -Eq '^[0-9a-f]{64}$'; then
+			fail_with_details "custom_sites_preservation_snapshot_invalid" "自定义禁止访问网站 SHA256 无效。" '"path":"'"$(json_escape "$file")"'","value":"'"$(json_escape "$reject_sha")"'"'
+			return 1
+		fi
+	elif [ "$proxy_count" != "0" ] || [ "$direct_count" != "0" ] || [ "$reject_count" != "0" ] || [ -n "$proxy_sha" ] || [ -n "$direct_sha" ] || [ -n "$reject_sha" ]; then
 		fail_with_details "custom_sites_preservation_snapshot_invalid" "未初始化的用户自定义网站列表包含不一致的计数或 SHA256。" '"path":"'"$(json_escape "$file")"'"'
 		return 1
 	fi
 
-	printf '%s|%s|%s|%s|%s\n' "$initialized" "$proxy_count" "$direct_count" "$proxy_sha" "$direct_sha"
+	printf '%s|%s|%s|%s|%s|%s|%s\n' "$initialized" "$proxy_count" "$direct_count" "$reject_count" "$proxy_sha" "$direct_sha" "$reject_sha"
 }
 
 custom_sites_preservation_json() {
-	local fields initialized proxy_count direct_count proxy_sha direct_sha
+	local fields initialized proxy_count direct_count reject_count proxy_sha direct_sha reject_sha
 	fields="$1"
-	IFS='|' read -r initialized proxy_count direct_count proxy_sha direct_sha <<EOF
+	IFS='|' read -r initialized proxy_count direct_count reject_count proxy_sha direct_sha reject_sha <<EOF
 $fields
 EOF
-	printf '{"initialized":%s,"proxy_count":%s,"direct_count":%s,"proxy_sha256":"%s","direct_sha256":"%s"}' \
-		"$initialized" "$proxy_count" "$direct_count" "$(json_escape "$proxy_sha")" "$(json_escape "$direct_sha")"
+	printf '{"initialized":%s,"proxy_count":%s,"direct_count":%s,"reject_count":%s,"proxy_sha256":"%s","direct_sha256":"%s","reject_sha256":"%s"}' \
+		"$initialized" "$proxy_count" "$direct_count" "$reject_count" "$(json_escape "$proxy_sha")" "$(json_escape "$direct_sha")" "$(json_escape "$reject_sha")"
+}
+
+# Populate the version and asset fields local to core_update_check after each fetch.
+read_core_check_manifest() {
+	local manifest arch
+	manifest="$1"
+	arch="$2"
+	asset_url="$(jsonfilter -i "$manifest" -e "@.assets[@.arch=\"$arch\"].url" 2>/dev/null)"
+	asset_sha="$(jsonfilter -i "$manifest" -e "@.assets[@.arch=\"$arch\"].sha256" 2>/dev/null)"
+	asset_version="$(jsonfilter -i "$manifest" -e "@.version" 2>/dev/null)"
+	if [ -z "$asset_url" ] || [ -z "$asset_sha" ]; then
+		fail "manifest_asset_missing" "Release 清单中没有匹配此路由器的 Linux 二进制文件。"
+		return 1
+	fi
+	if [ -z "$asset_version" ]; then
+		fail "manifest_version_missing" "Release 清单中没有 localClash 版本号。"
+		return 1
+	fi
 }
 
 core_update_check() {
@@ -640,22 +729,8 @@ core_update_check() {
 		return 1
 	}
 	manifest="$tmpdir/manifest.json"
-	if ! fetch_manifest "$MANIFEST_URL" "$manifest"; then
+	if ! fetch_update_metadata "$MANIFEST_URL" "$manifest" read_core_check_manifest "$arch" manifest_download_failed "无法下载 localClash Release 清单。"; then
 		rm -rf "$tmpdir"
-		fail "manifest_download_failed" "无法下载 localClash Release 清单。"
-		return 1
-	fi
-	asset_url="$(jsonfilter -i "$manifest" -e "@.assets[@.arch=\"$arch\"].url" 2>/dev/null)"
-	asset_sha="$(jsonfilter -i "$manifest" -e "@.assets[@.arch=\"$arch\"].sha256" 2>/dev/null)"
-	asset_version="$(jsonfilter -i "$manifest" -e "@.version" 2>/dev/null)"
-	if [ -z "$asset_url" ] || [ -z "$asset_sha" ]; then
-		rm -rf "$tmpdir"
-		fail "manifest_asset_missing" "Release 清单中没有匹配此路由器的 Linux 二进制文件。"
-		return 1
-	fi
-	if [ -z "$asset_version" ]; then
-		rm -rf "$tmpdir"
-		fail "manifest_version_missing" "Release 清单中没有 localClash 版本号。"
 		return 1
 	fi
 	rm -rf "$tmpdir"
@@ -666,6 +741,28 @@ core_update_check() {
 		update_available=false
 	fi
 	ok '"changed":false,"summary":"localClash 核心更新检查完成。","core":{"installed":true,"path":"'"$(json_escape "$CORE")"'","arch":"'"$(json_escape "$arch")"'","current_sha256":"'"$(json_escape "$current_sha")"'","latest_sha256":"'"$(json_escape "$asset_sha")"'","latest_version":"'"$(json_escape "$asset_version")"'","asset_url":"'"$(json_escape "$asset_url")"'"},"latest_version":"'"$(json_escape "$asset_version")"'","relation":"'"$(json_escape "$relation")"'","update_available":'"$update_available"',"checked_at":'"$(now_epoch)"
+}
+
+# Populate the package fields local to luci_update_check after each fetch.
+read_luci_check_release() {
+	local release manager
+	release="$1"
+	manager="$2"
+	tag="$(jsonfilter -i "$release" -e '@.tag_name' 2>/dev/null)"
+	if [ -z "$tag" ]; then
+		fail "luci_release_version_missing" "最新 Release 中没有版本标签。"
+		return 1
+	fi
+	asset_url="$(luci_update_asset_url "$release" "$manager")"
+	if [ -z "$asset_url" ]; then
+		fail "luci_release_asset_missing" "最新 Release 中没有匹配当前包管理器的 LuCI 安装包。"
+		return 1
+	fi
+	asset_version="$(luci_update_asset_version "$manager" "$asset_url")"
+	if [ -z "$asset_version" ]; then
+		fail "luci_release_version_missing" "无法从最新 Release 安装包名称中识别 LuCI 版本。"
+		return 1
+	fi
 }
 
 luci_update_check() {
@@ -689,22 +786,8 @@ luci_update_check() {
 		return 1
 	}
 	release="$tmpdir/latest.json"
-	if ! fetch_url "$LUCI_RELEASE_API" "$release"; then
+	if ! fetch_update_metadata "$LUCI_RELEASE_API" "$release" read_luci_check_release "$manager" luci_release_download_failed "无法读取 localclash-luci 最新 Release。"; then
 		rm -rf "$tmpdir"
-		fail "luci_release_download_failed" "无法读取 localclash-luci 最新 Release。"
-		return 1
-	fi
-	tag="$(jsonfilter -i "$release" -e '@.tag_name' 2>/dev/null)"
-	asset_url="$(luci_update_asset_url "$release" "$manager")"
-	if [ -z "$asset_url" ]; then
-		rm -rf "$tmpdir"
-		fail "luci_release_asset_missing" "最新 Release 中没有匹配当前包管理器的 LuCI 安装包。"
-		return 1
-	fi
-	asset_version="$(luci_update_asset_version "$manager" "$asset_url")"
-	if [ -z "$asset_version" ]; then
-		rm -rf "$tmpdir"
-		fail "luci_release_version_missing" "无法从最新 Release 安装包名称中识别 LuCI 版本。"
 		return 1
 	fi
 	version_relation="$(luci_version_relation "$manager" "$current_version" "$asset_version")" || {
@@ -715,7 +798,7 @@ luci_update_check() {
 	rm -rf "$tmpdir"
 	update_available=false
 	[ "$version_relation" = "target_newer" ] && update_available=true
-	ok '"changed":false,"summary":"LuCI 更新检查完成。","current_version":"'"$(json_escape "$current_version")"'","latest_version":"'"$(json_escape "$asset_version")"'","release_tag":"'"$(json_escape "$tag")"'","relation":"'"$(json_escape "$version_relation")"'","update_available":'"$update_available"',"checked_at":'"$(now_epoch)"',"luci_package":{"installed":true,"name":"luci-app-localclash","version":"'"$(json_escape "$current_version")"'","manager":"'"$(json_escape "$manager")"'","latest_url":"https://github.com/qoli/localclash-luci/releases/latest","release_api":"'"$(json_escape "$LUCI_RELEASE_API")"'"}}'
+	ok '"changed":false,"summary":"LuCI 更新检查完成。","current_version":"'"$(json_escape "$current_version")"'","latest_version":"'"$(json_escape "$asset_version")"'","release_tag":"'"$(json_escape "$tag")"'","relation":"'"$(json_escape "$version_relation")"'","update_available":'"$update_available"',"checked_at":'"$(now_epoch)"',"luci_package":{"installed":true,"name":"luci-app-localclash","version":"'"$(json_escape "$current_version")"'","manager":"'"$(json_escape "$manager")"'","latest_url":"https://github.com/qoli/localclash-luci/releases/latest","release_api":"'"$(json_escape "$LUCI_RELEASE_API")"'"}'
 }
 
 luci_update_retry() {
@@ -724,6 +807,9 @@ luci_update_retry() {
 	shift
 	attempt=1
 	while [ "$attempt" -le "$LUCI_UPDATE_MAX_ATTEMPTS" ]; do
+		if bounded_stage_expired; then
+			return 124
+		fi
 		if "$@"; then
 			if [ "$attempt" -gt 1 ]; then
 				log_line "LuCI 更新：${label}在第 ${attempt}/${LUCI_UPDATE_MAX_ATTEMPTS} 次尝试成功"
@@ -744,7 +830,7 @@ luci_update_retry() {
 }
 
 luci_update() {
-	local manager tmpdir release asset_url asset_version current_version version_relation sha_url package sha_file expected actual install_log tag rc install_excerpt
+	local manager tmpdir release asset_url asset_version current_version version_relation digest sha_url sha_source first_asset_url package sha_file expected actual install_log tag rc install_excerpt
 	log_line "LuCI 更新：开始"
 	if ! command -v jsonfilter >/dev/null 2>&1; then
 		fail "jsonfilter_missing" "需要 jsonfilter 解析 localclash-luci Release 信息。"
@@ -773,8 +859,7 @@ luci_update() {
 	fi
 	tag="$(jsonfilter -i "$release" -e '@.tag_name' 2>/dev/null)"
 	asset_url="$(luci_update_asset_url "$release" "$manager")"
-	sha_url="$(luci_update_sha_url "$release" "$manager")"
-	if [ -z "$asset_url" ] || [ -z "$sha_url" ]; then
+	if [ -z "$asset_url" ]; then
 		rm -rf "$tmpdir"
 		fail "luci_release_asset_missing" "最新 Release 中没有匹配当前包管理器的 LuCI 安装包。"
 		return 1
@@ -805,20 +890,46 @@ luci_update() {
 			return 0
 		fi
 	fi
-	log_line "LuCI 更新：正在下载 ${tag:-latest} 校验文件"
-	if ! luci_update_retry "下载校验文件" fetch_url_direct_first "$sha_url" "$sha_file"; then
-		rm -rf "$tmpdir"
-		fail "luci_package_download_failed" "无法下载 LuCI 安装包校验文件。"
-		return 1
-	fi
-	expected="$(sha256_expected_from_file "$sha_file")"
+	first_asset_url="$asset_url"
+	digest="$(luci_update_asset_digest "$release" "$asset_url")"
+	case "$digest" in
+		""|null)
+			sha_url="$(luci_update_sha_url "$release" "$manager")"
+			if [ -z "$sha_url" ]; then
+				rm -rf "$tmpdir"
+				fail "luci_release_asset_missing" "最新 Release 缺少 LuCI 安装包的 SHA-256 校验信息。"
+				return 1
+			fi
+			log_line "LuCI 更新：正在下载 ${tag:-latest} 校验文件"
+			if ! sha_source="$(luci_update_retry "下载校验文件" fetch_url_direct_first "$sha_url" "$sha_file")"; then
+				rm -rf "$tmpdir"
+				fail "luci_package_download_failed" "无法下载 LuCI 安装包校验文件。"
+				return 1
+			fi
+			expected="$(sha256_expected_from_file "$sha_file")"
+			if [ "$sha_url" = "$asset_url.sha256" ] && [ -n "$sha_source" ]; then
+				first_asset_url="${sha_source%.sha256}"
+			fi
+			;;
+		sha256:*)
+			expected="${digest#sha256:}"
+			case "$expected" in *[!0-9a-fA-F]*) expected="" ;; esac
+			if [ "${#expected}" -eq 64 ]; then
+				expected="$(printf '%s' "$expected" | tr 'A-F' 'a-f')"
+				log_line "LuCI 更新：使用 Release 安装包的 SHA-256"
+			else
+				expected=""
+			fi
+			;;
+		*) expected="" ;;
+	esac
 	if [ -z "$expected" ]; then
 		rm -rf "$tmpdir"
-		fail "luci_package_checksum_failed" "LuCI 安装包校验文件为空或格式错误。"
+		fail "luci_package_checksum_failed" "LuCI 安装包 SHA-256 校验信息为空或格式错误。"
 		return 1
 	fi
 	log_line "LuCI 更新：正在下载 ${tag:-latest} 安装包"
-	if ! luci_update_retry "下载并校验安装包" fetch_url_verified_direct_first "$asset_url" "$package" "$expected"; then
+	if ! luci_update_retry "下载并校验安装包" fetch_url_verified_direct_first "$asset_url" "$package" "$expected" "$first_asset_url"; then
 		rm -rf "$tmpdir"
 		fail_with_details "luci_package_checksum_failed" "LuCI 安装包下载失败或 sha256 校验失败，可能是 GitHub 镜像尚未同步最新 Release。" '"expected_sha":"'"$(json_escape "$expected")"'","target_version":"'"$(json_escape "$asset_version")"'"'
 		return 1
@@ -835,6 +946,10 @@ luci_update() {
 		rm -rf "$tmpdir"
 		fail_with_details "luci_package_metadata_invalid" "LuCI 安装包的套件名称或架构不兼容，已在调用包管理器前拒绝。" '"install_output":"'"$install_excerpt"'","package_manager":"'"$(json_escape "$manager")"'","target_version":"'"$(json_escape "$asset_version")"'"'
 		return 1
+	fi
+	if bounded_stage_expired; then
+		rm -rf "$tmpdir"
+		return 124
 	fi
 	log_line "LuCI 更新：sha256 校验通过，正在安装"
 	luci_update_install_package "$manager" "$package" "$install_log"
@@ -882,8 +997,13 @@ write_task_running() {
 	summary="$1"
 	task="${2:-task}"
 	extra=""
-	if [ "$task" = runtime_restart ] || [ "$task" = subscription_schedule ]; then
+	if [ "$task" = one_click_update ]; then
+		extra=',"task_id":"'"$(json_escape "$3")"'"'
+	elif [ "$task" = runtime_restart ] || [ "$task" = subscription_schedule ] || [ "$task" = pool_capability ] || [ "$task" = pool_schedule ]; then
 		extra=',"cancellable":false,"task_id":"'"$(json_escape "$3")"'"'
+	fi
+	if [ "$task" = pool_capability ]; then
+		extra="$extra,\"requested_enabled\":$4"
 	fi
 	printf '{"ok":true,"running":true,"done":false,"started_at":%s,"task":"%s","summary":"%s"%s}\n' "$(now_epoch)" "$(json_escape "$task")" "$(json_escape "$summary")" "$extra" > "${TASK_STATUS}.tmp.$$" && mv "${TASK_STATUS}.tmp.$$" "$TASK_STATUS"
 }
@@ -936,7 +1056,9 @@ write_task_done() {
 	completed="$(now_epoch)"
 	cancellable="$(jsonfilter -i "$TASK_STATUS" -e '@.cancellable' 2>/dev/null || true)"
 	extra=""
-	if [ "$task" = runtime_restart ] || [ "$task" = subscription_schedule ]; then
+	if [ "$task" = one_click_update ]; then
+		extra=',"task_id":"'"$(json_escape "$(jsonfilter -i "$TASK_STATUS" -e '@.task_id')")"'"'
+	elif [ "$task" = runtime_restart ] || [ "$task" = subscription_schedule ] || [ "$task" = pool_capability ] || [ "$task" = pool_schedule ]; then
 		extra=',"cancellable":false,"task_id":"'"$(json_escape "$(jsonfilter -i "$TASK_STATUS" -e '@.task_id')")"'"'
 	elif [ "$cancellable" = false ]; then
 		extra=',"cancellable":false'
@@ -1065,7 +1187,7 @@ with_lock() {
 }
 
 with_update_check_lock() {
-	local kind lock_dir lock_pid rc
+	local kind lock_dir lock_pid rc LOG
 	kind="$1"
 	shift
 	case "$kind" in
@@ -1075,6 +1197,8 @@ with_update_check_lock() {
 			return 1
 			;;
 	esac
+	mkdir -p "$UPDATE_CHECK_DIR" || { fail "update_check_state_failed" "无法建立版本检查状态。"; return 1; }
+	LOG="$UPDATE_CHECK_DIR/$kind.log"
 	lock_dir="${UPDATE_CHECK_LOCK_BASE}.${kind}"
 	if [ -d "$lock_dir" ]; then
 		lock_pid="$(cat "$lock_dir/pid" 2>/dev/null || true)"
@@ -1095,12 +1219,100 @@ with_update_check_lock() {
 	fi
 	printf '%s\n' "$$" > "$lock_dir/pid"
 	trap 'rm -rf "$lock_dir" 2>/dev/null || true' EXIT INT TERM
+	: > "$LOG"
 	"$@"
 	rc=$?
 	rm -rf "$lock_dir"
 	trap - EXIT INT TERM
 	return "$rc"
 }
+
+# Publish each result independently. The synchronous RPC methods retain the
+# same lock, checks and response format for clients using them directly.
+write_update_check_result() {
+	local dir kind
+	dir="$1"
+	kind="$2"
+	"$HELPER_SELF" call "${kind}_update_check" </dev/null > "$dir/$kind.tmp" || :
+	if [ ! -s "$dir/$kind.tmp" ]; then
+		fail "update_check_interrupted" "版本检查中断，请重新检查。" > "$dir/$kind.tmp"
+	fi
+	mv "$dir/$kind.tmp" "$dir/$kind.json"
+}
+
+update_checks_start() (
+	local dir run_id previous
+	umask 077
+	mkdir -p "$UPDATE_CHECK_DIR" || { fail "update_check_state_failed" "无法建立版本检查状态。"; return; }
+	exec 9>"$UPDATE_CHECK_DIR/start.lock" || return 1
+	# Only the short start/join transaction holds this lock. The detached
+	# workers close fd 9 and never hold an rpcd request or its pipes open.
+	flock -x 9 || { fail "update_check_state_failed" "无法锁定版本检查状态。"; return; }
+	if [ -f "$UPDATE_CHECK_DIR/current" ] && read -r run_id < "$UPDATE_CHECK_DIR/current" &&
+		{ [ ! -f "$UPDATE_CHECK_DIR/$run_id/core.json" ] || [ ! -f "$UPDATE_CHECK_DIR/$run_id/luci.json" ]; } &&
+		! flock -n "$UPDATE_CHECK_DIR/$run_id/worker.lock" true; then
+		ok '"run_id":"'"$run_id"'"'
+		return
+	fi
+	# Keep the last completed run available while another tab starts a check.
+	previous="${run_id:-}"
+	for dir in "$UPDATE_CHECK_DIR"/run.*; do
+		[ -d "$dir" ] && [ "${dir##*/}" != "$previous" ] || continue
+		rm -rf "$dir"
+	done
+	dir="$(mktemp -d "$UPDATE_CHECK_DIR/run.XXXXXXXX")" || { fail "update_check_state_failed" "无法建立版本检查状态。"; return; }
+	run_id="${dir##*/}"
+	exec 8>"$dir/worker.lock" || return 1
+	flock -x 8 || { fail "update_check_state_failed" "无法记录版本检查状态。"; return; }
+	(
+		write_update_check_result "$dir" luci &
+		write_update_check_result "$dir" core &
+		wait
+	) 9>&- </dev/null >"$dir/worker.log" 2>&1 &
+	printf '%s\n' "$run_id" > "$UPDATE_CHECK_DIR/current.tmp" && mv "$UPDATE_CHECK_DIR/current.tmp" "$UPDATE_CHECK_DIR/current" || {
+		fail "update_check_state_failed" "无法记录版本检查状态。"; return;
+	}
+	ok '"run_id":"'"$run_id"'"'
+)
+
+update_checks_status() (
+	local run_id dir kind running
+	run_id="$(jsonfilter -e '@.run_id' 2>/dev/null)"
+	case "$run_id" in
+		run.????????) ;;
+		*) fail "update_check_unknown" "版本检查记录已失效，请重新检查。"; return ;;
+	esac
+	case "$run_id" in
+		*[!a-zA-Z0-9.]*) fail "update_check_unknown" "版本检查记录已失效，请重新检查。"; return ;;
+	esac
+	# Hold the same short transaction lock while streaming the snapshot so a
+	# new generation cannot reclaim these files between the presence check and cat.
+	if [ ! -f "$UPDATE_CHECK_DIR/start.lock" ]; then
+		fail "update_check_unknown" "版本检查记录已失效，请重新检查。"
+		return
+	fi
+	exec 9<"$UPDATE_CHECK_DIR/start.lock" || return 1
+	flock -s 9 || { fail "update_check_state_failed" "无法读取版本检查状态。"; return; }
+	dir="$UPDATE_CHECK_DIR/$run_id"
+	if [ ! -f "$dir/worker.lock" ]; then
+		fail "update_check_unknown" "版本检查记录已失效，请重新检查。"
+		return
+	fi
+	running=false
+	flock -n "$dir/worker.lock" true || running=true
+	printf '{"ok":true,"run_id":"%s"' "$run_id"
+	for kind in luci core; do
+		printf ',"%s":' "$kind"
+		if [ -s "$dir/$kind.json" ]; then
+			cat "$dir/$kind.json"
+		elif [ "$running" = true ]; then
+			printf null
+		else
+			fail "update_check_interrupted" "版本检查中断，请重新检查。"
+		fi
+	done
+	printf '}\n'
+)
 
 child_pids() {
 	local parent status pid ppid
@@ -1136,6 +1348,8 @@ task_cancel() {
 				fail "task_not_cancellable" "订阅已进入运行时重启和网络接管验证阶段，不能中途取消；关闭页面不会停止任务。"
 			elif [ "$task" = subscription_schedule ]; then
 				fail "task_not_cancellable" "订阅更新和热加载任务不能中途取消；关闭页面不会停止任务。"
+			elif [ "$task" = pool_capability ] || [ "$task" = pool_schedule ]; then
+				fail "task_not_cancellable" "线路池设置正在应用。关闭页面后任务会继续执行。"
 			else
 				fail "task_not_cancellable" "重启正在恢复运行时和网络接管，不能中途取消；关闭页面不会停止任务。"
 			fi
@@ -1191,36 +1405,85 @@ run_with_heartbeat_until_complete() {
 	run_with_heartbeat_timeout 0 "$@"
 }
 
+bounded_stage_expired() {
+	[ -n "${bounded_stage_deadline:-}" ] && [ "$(now_epoch)" -ge "$bounded_stage_deadline" ]
+}
+
+stage_heartbeat() {
+	local stage_pid label started sleeper elapsed
+	stage_pid="$1"
+	label="$2"
+	started="$3"
+	sleeper=""
+	trap '
+		if [ -n "$sleeper" ]; then
+			kill "$sleeper" 2>/dev/null || true
+			wait "$sleeper" 2>/dev/null || true
+		fi
+		exit 0
+	' TERM
+	while kill -0 "$stage_pid" 2>/dev/null; do
+		sleep "$TASK_HEARTBEAT_INTERVAL" &
+		sleeper="$!"
+		wait "$sleeper" || return 0
+		sleeper=""
+		if kill -0 "$stage_pid" 2>/dev/null; then
+			elapsed=$(($(now_epoch) - started))
+			log_line "${label}：仍在执行（${elapsed}s）"
+		fi
+	done
+}
+
 run_with_heartbeat_timeout() {
-	local timeout label output tmp_output pid elapsed rc
+	local timeout label output tmp_output pid started elapsed delay remaining rc timed_out bounded_stage_deadline heartbeat_pid
 	timeout="$1"
 	label="$2"
 	output="$3"
 	shift 3
-	elapsed=0
+	started="$(now_epoch)"
+	timed_out=false
+	bounded_stage_deadline=""
+	heartbeat_pid=""
+	if [ "$timeout" -gt 0 ]; then
+		bounded_stage_deadline=$((started + timeout))
+	fi
 	tmp_output="${output}.run.$$"
 	rm -f "$tmp_output"
 	( "$@" > "$tmp_output" ) &
 	pid="$!"
-	while kill -0 "$pid" 2>/dev/null; do
-		sleep "$TASK_HEARTBEAT_INTERVAL"
-		if kill -0 "$pid" 2>/dev/null; then
-			elapsed=$((elapsed + TASK_HEARTBEAT_INTERVAL))
+	if [ -z "$bounded_stage_deadline" ]; then
+		stage_heartbeat "$pid" "$label" "$started" </dev/null >/dev/null 2>&1 &
+		heartbeat_pid="$!"
+	else
+		while kill -0 "$pid" 2>/dev/null; do
+			delay="$TASK_HEARTBEAT_INTERVAL"
+			remaining=$((bounded_stage_deadline - $(now_epoch)))
+			[ "$remaining" -ge "$delay" ] || delay="$remaining"
+			[ "$delay" -le 0 ] || sleep "$delay"
+			kill -0 "$pid" 2>/dev/null || break
+			elapsed=$(($(now_epoch) - started))
 			log_line "${label}：仍在执行（${elapsed}s）"
-			if [ "$timeout" -gt 0 ] && [ "$elapsed" -ge "$timeout" ]; then
+			if bounded_stage_expired; then
 				log_line "${label}：超过 ${timeout}s，已停止等待"
+				timed_out=true
 				kill_process_tree -TERM "$pid"
 				sleep 2
 				kill_process_tree -KILL "$pid"
-				wait "$pid" 2>/dev/null || true
-				rm -f "$tmp_output"
-				printf '{"ok":false,"code":"step_timeout","message":"%s 超时，请检查路由器是否能访问下载源，或稍后重试。","details":{"timeout_seconds":%s},"next_actions":["确认路由器可以访问下载源后重试。"]}\n' "$(json_escape "$label")" "$timeout" > "$output"
-				return 124
+				break
 			fi
-		fi
-	done
-	wait "$pid"
-	rc="$?"
+		done
+	fi
+	rc=0
+	wait "$pid" || rc="$?"
+	if [ -n "$heartbeat_pid" ]; then
+		kill "$heartbeat_pid" 2>/dev/null || true
+		wait "$heartbeat_pid" 2>/dev/null || true
+	fi
+	if [ "$timed_out" = true ] || { [ "$rc" -ne 0 ] && bounded_stage_expired; }; then
+		rm -f "$tmp_output"
+		printf '{"ok":false,"code":"step_timeout","message":"%s 超时，请检查路由器是否能访问下载源，或稍后重试。","details":{"timeout_seconds":%s},"next_actions":["确认路由器可以访问下载源后重试。"]}\n' "$(json_escape "$label")" "$timeout" > "$output"
+		return 124
+	fi
 	if [ -f "$tmp_output" ]; then
 		mv "$tmp_output" "$output"
 	else
@@ -1230,31 +1493,54 @@ run_with_heartbeat_timeout() {
 }
 
 fetch_single_url() {
-	local url output downloader stderr_file started completed elapsed rc bytes host line failure_reason
+	local url output downloader stderr_file started completed elapsed rc bytes host line failure_reason timeout remaining
 	url="$1"
 	output="$2"
 	host="$(download_url_host "$url")"
 	stderr_file="${output}.fetch-stderr.$$"
 	started="$(now_epoch)"
+	timeout="$FETCH_TIMEOUT"
+	if [ -n "${bounded_stage_deadline:-}" ]; then
+		remaining=$((bounded_stage_deadline - started))
+		if [ "$remaining" -le 0 ]; then
+			log_line "下载：当前步骤已超时，未开始请求 host=$host"
+			return 124
+		fi
+		[ "$remaining" -ge "$timeout" ] || timeout="$remaining"
+	fi
 	rm -f "$stderr_file" "$output"
-	if command -v uclient-fetch >/dev/null 2>&1; then
+	if [ "${3:-}" = mihomo ]; then
+		downloader=mihomo_proxy
+	elif [ -n "${https_proxy:-}${HTTPS_PROXY:-}${http_proxy:-}${all_proxy:-}${ALL_PROXY:-}" ] && command -v curl >/dev/null 2>&1; then
+		# curl supports HTTPS downloads through the configured HTTP proxy.
+		downloader="curl"
+	elif command -v uclient-fetch >/dev/null 2>&1; then
 		downloader="uclient-fetch"
-		log_line "下载：开始 downloader=$downloader host=$host timeout=${FETCH_TIMEOUT}s"
-		fetch_with_watchdog "$url" uclient-fetch -T "$FETCH_TIMEOUT" -q -O "$output" "$url" 2>"$stderr_file"
-		rc=$?
 	elif command -v wget >/dev/null 2>&1; then
 		downloader="wget"
-		log_line "下载：开始 downloader=$downloader host=$host timeout=${FETCH_TIMEOUT}s"
-		fetch_with_watchdog "$url" wget -T "$FETCH_TIMEOUT" -q -O "$output" "$url" 2>"$stderr_file"
-		rc=$?
 	elif command -v curl >/dev/null 2>&1; then
 		downloader="curl"
-		log_line "下载：开始 downloader=$downloader host=$host timeout=${FETCH_TIMEOUT}s"
-		fetch_with_watchdog "$url" curl --max-time "$FETCH_TIMEOUT" -fsSL "$url" -o "$output" 2>"$stderr_file"
-		rc=$?
 	else
 		log_line "下载：失败 reason=downloader_missing host=$host"
 		return 1
+	fi
+	case "$downloader" in
+		mihomo_proxy) set -- env LOCALCLASH_WORKDIR="$STATE_DIR" "$CORE" update fetch-via-mihomo "$STATE_DIR/.runtime/mihomo/config.yaml" "$url" ;;
+		curl) set -- curl --disable --max-time "$timeout" -fsSL "$url" -o "$output" ;;
+		*) set -- "$downloader" -T "$timeout" -q -O "$output" "$url" ;;
+	esac
+	log_line "下载：开始 downloader=$downloader host=$host timeout=${timeout}s"
+	if [ "$downloader" = mihomo_proxy ]; then
+		fetch_with_watchdog "$url" "$timeout" "$@" > "$output" 2>"$stderr_file"
+		rc=$?
+		# An older installed Core can still bootstrap this update using mirrors.
+		if [ "$rc" != 0 ] && grep -q 'unknown command "update"' "$stderr_file"; then
+			: > "$stderr_file"
+			log_line "下载：当前核心未提供 Mihomo 下载入口，使用既有下载路径"
+		fi
+	else
+		fetch_with_watchdog "$url" "$timeout" "$@" 2>"$stderr_file"
+		rc=$?
 	fi
 	if [ -s "$stderr_file" ]; then
 		while IFS= read -r line; do
@@ -1313,7 +1599,7 @@ download_url_host() {
 }
 
 log_download_dns_context() {
-	local host dns_output dns_rc dns_summary
+	local host dns_output dns_rc dns_summary dns_timeout remaining
 	host="$1"
 	if [ -z "$host" ]; then
 		log_line "下载：DNS诊断 status=skipped reason=host_missing"
@@ -1324,8 +1610,17 @@ log_download_dns_context() {
 		return 0
 	fi
 	if command -v timeout >/dev/null 2>&1; then
-		dns_output="$(timeout 3 nslookup "$host" 2>&1)"
+		dns_timeout=3
+		if [ -n "${bounded_stage_deadline:-}" ]; then
+			remaining=$((bounded_stage_deadline - $(now_epoch)))
+			[ "$remaining" -gt 0 ] || return 0
+			[ "$remaining" -ge "$dns_timeout" ] || dns_timeout="$remaining"
+		fi
+		dns_output="$(timeout "$dns_timeout" nslookup "$host" 2>&1)"
 		dns_rc=$?
+	elif [ -n "${bounded_stage_deadline:-}" ]; then
+		log_line "下载：DNS诊断 host=$host status=skipped reason=timeout_unavailable"
+		return 0
 	else
 		dns_output="$(nslookup "$host" 2>&1)"
 		dns_rc=$?
@@ -1340,9 +1635,10 @@ log_download_dns_context() {
 }
 
 fetch_with_watchdog() {
-	local label pid watchdog elapsed rc watchdog_dir timeout_marker
+	local label timeout pid watchdog elapsed delay remaining rc watchdog_dir timeout_marker
 	label="$1"
-	shift
+	timeout="$2"
+	shift 2
 	watchdog_dir="$(mktemp -d /tmp/localclash-fetch-watchdog.XXXXXX)" || {
 		log_line "下载：失败 reason=watchdog_state_unavailable"
 		return 1
@@ -1353,13 +1649,16 @@ fetch_with_watchdog() {
 	(
 		elapsed=0
 		while kill -0 "$pid" 2>/dev/null; do
-			sleep 5
+			remaining=$((timeout - elapsed))
+			delay=5
+			[ "$remaining" -ge "$delay" ] || delay="$remaining"
+			sleep "$delay"
 			if kill -0 "$pid" 2>/dev/null; then
-				elapsed=$((elapsed + 5))
+				elapsed=$((elapsed + delay))
 				log_line "下载：等待 ${label}（${elapsed}s）"
-				if [ "$elapsed" -ge "$FETCH_TIMEOUT" ]; then
+				if [ "$elapsed" -ge "$timeout" ]; then
 					: > "$timeout_marker"
-					log_line "下载：超时 ${label} timeout=${FETCH_TIMEOUT}s"
+					log_line "下载：超时 ${label} timeout=${timeout}s"
 					kill "$pid" 2>/dev/null || exit 0
 					sleep 2
 					kill -9 "$pid" 2>/dev/null || true
@@ -1430,6 +1729,9 @@ select_github_mirror() {
 		fi
 	fi
 
+	# The API is checked with the requested release JSON. Quick checks also
+	# use real metadata instead of spending their RPC deadline on preflights.
+	[ "$kind" != api ] && [ "${3:-}" != update_check ] || return 1
 	for mirror in $mirrors; do
 		if mirror_probe_ok "$kind" "$mirror"; then
 			printf '%s\n' "$mirror" > "$cache"
@@ -1534,8 +1836,9 @@ raw_github_to_jsdelivr() {
 }
 
 github_download_candidates() {
-	local url mirror selected
+	local url mirror selected mode
 	url="$1"
+	mode="${2:-}"
 	case "$GITHUB_MIRROR" in
 		0|off|false|direct|none)
 			printf '%s\n' "$url"
@@ -1543,9 +1846,10 @@ github_download_candidates() {
 			;;
 	esac
 
+	[ "$mode" != update_check ] || printf '%s\n' "$url"
 	case "$url" in
 		https://github.com/*)
-			selected="$(select_github_mirror release "$GITHUB_RELEASE_MIRRORS" 2>/dev/null || true)"
+			selected="$(select_github_mirror release "$GITHUB_RELEASE_MIRRORS" "$mode" 2>/dev/null || true)"
 			if [ -n "$selected" ]; then
 				printf '%s%s\n' "$selected" "${url#https://github.com}"
 			fi
@@ -1554,7 +1858,7 @@ github_download_candidates() {
 			done
 			;;
 		https://api.github.com/*)
-			selected="$(select_github_mirror api "$GITHUB_API_MIRRORS" 2>/dev/null || true)"
+			selected="$(select_github_mirror api "$GITHUB_API_MIRRORS" "$mode" 2>/dev/null || true)"
 			if [ -n "$selected" ]; then
 				printf '%s%s\n' "$selected" "${url#https://api.github.com}"
 			fi
@@ -1563,7 +1867,7 @@ github_download_candidates() {
 			done
 			;;
 		https://raw.githubusercontent.com/*)
-			selected="$(select_github_mirror raw "$GITHUB_RAW_MIRRORS" 2>/dev/null || true)"
+			selected="$(select_github_mirror raw "$GITHUB_RAW_MIRRORS" "$mode" 2>/dev/null || true)"
 			if [ -n "$selected" ]; then
 				case "$selected" in
 					https://fastly.jsdelivr.net/gh) raw_github_to_jsdelivr "$url" ;;
@@ -1580,13 +1884,17 @@ github_download_candidates() {
 			;;
 	esac
 
-	printf '%s\n' "$url"
+	[ "$mode" = update_check ] || printf '%s\n' "$url"
 }
 
 commit_download_output() {
 	local tmp output
 	tmp="$1"
 	output="$2"
+	if bounded_stage_expired; then
+		rm -f "$tmp"
+		return 124
+	fi
 	if mv "$tmp" "$output"; then
 		return 0
 	fi
@@ -1598,17 +1906,60 @@ sha256_expected_from_file() {
 	awk 'NF && $1 ~ /^[0-9A-Fa-f]+$/ && length($1) == 64 {print $1; exit}' "$1" 2>/dev/null | tr 'A-F' 'a-f'
 }
 
+# LuCI XHR defaults to 20s on iStoreOS 24.10 and 60s on other builds.
+# Reserve time for local package/hash checks and the RPC response.
+# Each source gets at most 4s so a stalled endpoint can be retried elsewhere.
+fetch_update_metadata() {
+	local url output reader target candidate bounded_stage_deadline
+	local FETCH_TIMEOUT="$FETCH_TIMEOUT"
+	url="$1"
+	output="$2"
+	reader="$3"
+	target="$4"
+	[ "$FETCH_TIMEOUT" -le 4 ] || FETCH_TIMEOUT=4
+	bounded_stage_deadline=$(( $(now_epoch) + 12 ))
+	for candidate in $(github_download_candidates "$url" update_check); do
+		bounded_stage_expired && break
+		log_line "更新检查：尝试 $candidate"
+		if fetch_single_url "$candidate" "$output"; then
+			if "$reader" "$output" "$target" > "$output.error"; then
+				note_github_candidate_success "$url" "$candidate"
+				return 0
+			fi
+			log_line "更新检查：来源返回的版本或安装包信息无效 host=$(download_url_host "$candidate")"
+		fi
+		note_github_candidate_failure "$url" "$candidate"
+	done
+	if [ -s "$output.error" ]; then
+		cat "$output.error"
+	else
+		fail "$5" "$6"
+	fi
+	return 1
+}
+
+fetch_preferred_update() {
+	[ "${prefer_mihomo_update:-0}" = 1 ] && core_installed || return 1
+	fetch_single_url "$1" "$2" mihomo
+}
+
 fetch_url() {
 	local url output tmp candidate
 	url="$1"
 	output="$2"
 	tmp="$output.download.$$"
 	rm -f "$tmp"
+	if fetch_preferred_update "$url" "$tmp"; then
+		commit_download_output "$tmp" "$output" || return 1
+		[ "${3:-}" != report_source ] || printf '%s\n' "$url"
+		return 0
+	fi
 	for candidate in $(github_download_candidates "$url"); do
 		log_line "下载：尝试 $candidate"
 		if fetch_single_url "$candidate" "$tmp"; then
 			commit_download_output "$tmp" "$output" || return 1
 			note_github_candidate_success "$url" "$candidate"
+			[ "${3:-}" != report_source ] || printf '%s\n' "$candidate"
 			return 0
 		fi
 		note_github_candidate_failure "$url" "$candidate"
@@ -1621,12 +1972,17 @@ fetch_url_direct_first() {
 	local url output tmp candidate switched
 	url="$1"
 	output="$2"
+	if [ "${prefer_mihomo_update:-0}" = 1 ]; then
+		fetch_url "$url" "$output" report_source
+		return $?
+	fi
 	switched=false
 	tmp="$output.download.$$"
 	rm -f "$tmp"
 	log_line "下载：尝试 $url"
 	if fetch_single_url "$url" "$tmp"; then
 		commit_download_output "$tmp" "$output" || return 1
+		printf '%s\n' "$url"
 		return 0
 	fi
 	rm -f "$tmp"
@@ -1640,6 +1996,7 @@ fetch_url_direct_first() {
 		if fetch_single_url "$candidate" "$tmp"; then
 			commit_download_output "$tmp" "$output" || return 1
 			note_github_candidate_success "$url" "$candidate"
+			printf '%s\n' "$candidate"
 			return 0
 		fi
 		note_github_candidate_failure "$url" "$candidate"
@@ -1654,6 +2011,10 @@ fetch_manifest() {
 	output="$2"
 	tmp="$output.download.$$"
 	rm -f "$tmp"
+	if fetch_preferred_update "$url" "$tmp" && jsonfilter -i "$tmp" -e '@.version' >/dev/null 2>&1; then
+		commit_download_output "$tmp" "$output"
+		return $?
+	fi
 	for candidate in $(github_download_candidates "$url"); do
 		log_line "下载：尝试 $candidate"
 		if fetch_single_url "$candidate" "$tmp"; then
@@ -1673,25 +2034,36 @@ fetch_manifest() {
 }
 
 fetch_url_verified_direct_first() {
-	local url output expected_sha tmp candidate actual_sha switched
+	local url output expected_sha first_url tmp candidate actual_sha switched
 	url="$1"
 	output="$2"
 	expected_sha="$3"
+	first_url="${4:-$url}"
+	if [ "${prefer_mihomo_update:-0}" = 1 ]; then
+		fetch_url_verified "$url" "$output" "$expected_sha"
+		return $?
+	fi
 	switched=false
 	tmp="$output.download.$$"
 	rm -f "$tmp"
-	log_line "下载：尝试 $url"
-	if fetch_single_url "$url" "$tmp"; then
+	if [ "$first_url" != "$url" ]; then
+		log_line "下载：沿用校验文件的来源 $first_url"
+		switched=true
+	fi
+	log_line "下载：尝试 $first_url"
+	if fetch_single_url "$first_url" "$tmp"; then
 		actual_sha="$(sha256sum "$tmp" | cut -d ' ' -f 1)"
 		if [ "$actual_sha" = "$expected_sha" ]; then
 			commit_download_output "$tmp" "$output" || return 1
+			note_github_candidate_success "$url" "$first_url"
 			return 0
 		fi
-		log_line "下载：$url 校验和不匹配"
+		log_line "下载：$first_url 校验和不匹配"
 	fi
+	note_github_candidate_failure "$url" "$first_url"
 	rm -f "$tmp"
 	for candidate in $(github_download_candidates "$url"); do
-		[ "$candidate" = "$url" ] && continue
+		[ "$candidate" = "$first_url" ] && continue
 		if [ "$switched" = false ]; then
 			log_line "下载：正在切换 GitHub 镜像"
 			switched=true
@@ -1721,6 +2093,14 @@ fetch_url_verified() {
 	expected_sha="$3"
 	tmp="$output.download.$$"
 	rm -f "$tmp"
+	if fetch_preferred_update "$url" "$tmp"; then
+		actual_sha="$(sha256sum "$tmp" | cut -d ' ' -f 1)"
+		if [ "$actual_sha" = "$expected_sha" ]; then
+			commit_download_output "$tmp" "$output"
+			return $?
+		fi
+		log_line "下载：Mihomo 路径返回的文件校验和不匹配"
+	fi
 	for candidate in $(github_download_candidates "$url"); do
 		log_line "下载：尝试 $candidate"
 		if fetch_single_url "$candidate" "$tmp"; then
@@ -1793,7 +2173,7 @@ call_core() {
 		return 1
 	fi
 	workdir="$(resolve_state_dir)" || return 1
-	(cd / && LOCALCLASH_WORKDIR="$workdir" "$CORE" "$@") 2>>"$LOG"
+	(cd / && LOCALCLASH_UPDATE_PREFER_MIHOMO="${prefer_mihomo_update:-0}" LOCALCLASH_WORKDIR="$workdir" "$CORE" "$@") 2>>"$LOG"
 }
 
 call_takeover() {
@@ -1804,6 +2184,14 @@ call_takeover() {
 	fi
 	workdir="$(resolve_state_dir)" || return 1
 	(cd / && LOCALCLASH_CORE="$CORE" LOCALCLASH_WORKDIR="$workdir" "$TAKEOVER_MANAGER" "$@") 2>>"$LOG"
+}
+
+takeover_status() {
+	if [ ! -t 0 ] && [ "$(jsonfilter -e '@.probe_dns' 2>/dev/null)" = true ]; then
+		call_takeover status --json --probe-dns
+	else
+		call_takeover status --json
+	fi
 }
 
 runtime_stop() {
@@ -1859,11 +2247,12 @@ runtime_continuity_core_error_details() {
 }
 
 runtime_restart_continuity_run() {
-	local strategy expected_effective expected_profile source tmpdir before_effective before_runtime before_profile restart_ok runtime_after apply_ok post_effective post_runtime post_profile summary transition rc details
+	local strategy expected_effective expected_profile source staged_core tmpdir before_effective before_runtime before_profile restart_ok runtime_after apply_ok post_effective post_runtime post_profile summary transition rc details
 	strategy="$1"
 	expected_effective="$2"
 	expected_profile="$3"
 	source="$4"
+	staged_core="${5:-}"
 
 	case "$strategy" in
 		hot_reload|process_restart) ;;
@@ -1894,6 +2283,7 @@ runtime_restart_continuity_run() {
 		rc=$?
 	fi
 	if [ "$rc" -ne 0 ]; then
+		takeover_record_failure "$source" preflight_status "$rc" "$tmpdir/before.json"
 		details="$(runtime_continuity_core_error_details "$tmpdir/before.json")"
 		takeover_log_event_safe "$source" "runtime_restart_finished" "result" "failure" "stage" "preflight_status" "exit_code" "$rc" >/dev/null 2>&1 || true
 		runtime_continuity_fail "runtime_restart_preflight_status_failed" "重启前无法读取网络接管状态，未执行重启。" "preflight_status" false false "$details"
@@ -1939,12 +2329,13 @@ runtime_restart_continuity_run() {
 	fi
 
 	log_line "运行时重启：正在重启 Mihomo 并等待就绪"
-	if call_core runtime restart --strategy "$strategy" --json > "$tmpdir/runtime.json"; then
+	if LOCALCLASH_STAGED_MIHOMO="$staged_core" call_core runtime restart --strategy "$strategy" --json > "$tmpdir/runtime.json"; then
 		rc=0
 	else
 		rc=$?
 	fi
 	if [ "$rc" -ne 0 ]; then
+		takeover_record_failure "$source" runtime_restart "$rc" "$tmpdir/runtime.json"
 		details="$(runtime_continuity_core_error_details "$tmpdir/runtime.json")"
 		takeover_log_event_safe "$source" "runtime_restart_finished" "result" "failure" "stage" "runtime_restart" "exit_code" "$rc" >/dev/null 2>&1 || true
 		runtime_continuity_fail "runtime_restart_failed" "运行时重启失败；网络接管恢复未执行。" "runtime_restart" true true "$details"
@@ -1965,6 +2356,7 @@ runtime_restart_continuity_run() {
 		rc=$?
 	fi
 	if [ "$rc" -ne 0 ]; then
+		takeover_record_failure "$source" runtime_verify "$rc" "$tmpdir/runtime-after.json"
 		details="$(runtime_continuity_core_error_details "$tmpdir/runtime-after.json")"
 		runtime_continuity_fail "runtime_restart_postflight_runtime_failed" "运行时已执行重启，但无法读取重启后的运行状态。" "runtime_verify" true true "$details"
 		rm -rf "$tmpdir"
@@ -1987,6 +2379,7 @@ runtime_restart_continuity_run() {
 			rc=$?
 		fi
 		if [ "$rc" -ne 0 ]; then
+			takeover_record_failure "$source" takeover_restore "$rc" "$tmpdir/takeover-apply.json"
 			details="$(runtime_continuity_core_error_details "$tmpdir/takeover-apply.json")"
 			takeover_log_event_safe "$source" "runtime_restart_finished" "result" "failure" "stage" "takeover_restore" "exit_code" "$rc" >/dev/null 2>&1 || true
 			runtime_continuity_fail "takeover_restore_failed" "运行时已重启，但网络接管恢复失败。" "takeover_restore" true true "$details"
@@ -2009,6 +2402,7 @@ runtime_restart_continuity_run() {
 		rc=$?
 	fi
 	if [ "$rc" -ne 0 ]; then
+		takeover_record_failure "$source" takeover_verify "$rc" "$tmpdir/after.json"
 		details="$(runtime_continuity_core_error_details "$tmpdir/after.json")"
 		runtime_continuity_fail "runtime_restart_postflight_status_failed" "运行时已重启，但无法验证最终网络接管状态。" "takeover_verify" true true "$details"
 		rm -rf "$tmpdir"
@@ -2190,19 +2584,6 @@ base_assets_body() {
 		rm -f "$tmp"
 	fi
 	printf '"base_assets":{"installed":%s,"path":"%s","source":"localclash-core","missing":"%s","policy":"%s","default_template":"%s","rule_source_dir":"%s","default_patch_count":%s,"default_patches_installed":%s}' "$installed" "$(json_escape "$path")" "$(json_escape "$missing")" "$(json_escape "$policy")" "$(json_escape "$default_template")" "$(json_escape "$rule_source_dir")" "${default_patch_count:-0}" "$default_patches_installed"
-}
-
-mihomo_core_installed() {
-	local tmp installed
-	core_installed || return 1
-	tmp="/tmp/localclash-component-status.$$.json"
-	if ! call_core component status --json > "$tmp" 2>/dev/null; then
-		rm -f "$tmp"
-		return 1
-	fi
-	installed="$(jsonfilter -i "$tmp" -e '@.status.mihomo.installed' 2>/dev/null || true)"
-	rm -f "$tmp"
-	[ "$installed" = "true" ]
 }
 
 dashboard_installed() {
@@ -2468,18 +2849,14 @@ call_core_product_status() {
 	(cd / && LOCALCLASH_WORKDIR="$workdir" "$CORE" status --json)
 }
 
-status_required_bool() {
-	local path expression value
-	path="$1"
-	expression="$2"
-	value="$(jsonfilter -i "$path" -e "$expression" 2>/dev/null || true)"
-	case "$value" in
-		true|false)
-			printf '%s\n' "$value"
-			return 0
-			;;
-	esac
-	return 1
+status_booleans_valid() {
+	local value
+	for value; do
+		case "$value" in
+			true|false) ;;
+			*) return 1 ;;
+		esac
+	done
 }
 
 status_error_excerpt() {
@@ -2487,6 +2864,31 @@ status_error_excerpt() {
 	path="$1"
 	[ -s "$path" ] || return 0
 	sed -n '1,8p' "$path" 2>/dev/null | redact_diagnostic_stream | tr '\n\r\t' '   ' | cut -c1-480
+}
+
+dashboard_config() {
+	local config snippet
+	config="$STATE_DIR/.runtime/mihomo/config.yaml"
+	# Keep the YAML values intact for the Dashboard link parser in LuCI.
+	if ! snippet="$(LC_ALL=C awk '
+		/^(external-controller|external-ui|secret):/ {
+			key = substr($0, 1, index($0, ":") - 1)
+			if (seen[key]++)
+				next
+			gsub(/\\/, "\\\\&")
+			gsub(/"/, "\\\\&")
+			gsub(/\t/, "\\t")
+			gsub(/\r/, "\\r")
+			printf "%s%s", sep, $0
+			sep = "\\n"
+			if (++count == 3)
+				exit
+		}
+	' "$config" 2>/dev/null)"; then
+		fail "dashboard_config_unavailable" "无法读取 Mihomo 的 Dashboard 配置。"
+		return 1
+	fi
+	ok '"config":"'"$snippet"'"'
 }
 
 mcp_help() {
@@ -2646,12 +3048,13 @@ service_start() {
 
 status() {
 	local core_ok mihomo_ok dashboard_ok subscription_ok runtime_ok summary runtime_profile base_assets boot_restore luci_package
-	local snapshot snapshot_error snapshot_rc snapshot_ok error_excerpt core_version
-	local base_assets_ok base_assets_path base_assets_missing base_assets_policy base_assets_template base_assets_rule_source_dir base_assets_patch_count base_assets_patches_ok
-	local runtime_profile_path runtime_profile_exists runtime_profile_mode runtime_profile_core runtime_profile_core_path runtime_profile_source user_profile_path user_profile_exists
+	local snapshot snapshot_error snapshot_rc snapshot_ok snapshot_flags snapshot_fields extra error_excerpt
+	local core_version="" base_assets_ok base_assets_path="$STATE_DIR" base_assets_missing="" base_assets_policy="" base_assets_template=""
+	local base_assets_rule_source_dir="" base_assets_patch_count=0 base_assets_patches_ok=false
+	local runtime_profile_path="" runtime_profile_exists runtime_profile_mode="" runtime_profile_core="" runtime_profile_core_path=""
+	local runtime_profile_source="" user_profile_path="" user_profile_exists
 	local subscription_configured_value subscription_merged_value
 	core_ok="$(core_installed && echo true || echo false)"
-	core_version=""
 	if [ "$core_ok" = true ]; then
 		snapshot="/tmp/localclash-product-status.$$.json"
 		snapshot_error="${snapshot}.err"
@@ -2671,44 +3074,65 @@ status() {
 			return 1
 		fi
 
-		snapshot_ok="$(status_required_bool "$snapshot" '@.ok')" || snapshot_ok=""
-		base_assets_ok="$(status_required_bool "$snapshot" '@.status.components.base_assets.installed')" || base_assets_ok=""
-		mihomo_ok="$(status_required_bool "$snapshot" '@.status.components.mihomo.installed')" || mihomo_ok=""
-		dashboard_ok="$(status_required_bool "$snapshot" '@.status.components.dashboard.installed')" || dashboard_ok=""
-		runtime_profile_exists="$(status_required_bool "$snapshot" '@.status.config.runtime_profile.exists')" || runtime_profile_exists=""
-		user_profile_exists="$(status_required_bool "$snapshot" '@.status.config.runtime_profile.user_profile_exists')" || user_profile_exists=""
-		subscription_configured_value="$(status_required_bool "$snapshot" '@.status.subscription.configured')" || subscription_configured_value=""
-		subscription_merged_value="$(status_required_bool "$snapshot" '@.status.subscription.merged.exists')" || subscription_merged_value=""
-		runtime_ok="$(status_required_bool "$snapshot" '@.status.runtime.running')" || runtime_ok=""
-		if [ "$snapshot_ok" != true ] || [ -z "$base_assets_ok" ] || [ -z "$mihomo_ok" ] || [ -z "$dashboard_ok" ] ||
-			[ -z "$runtime_profile_exists" ] || [ -z "$user_profile_exists" ] || [ -z "$subscription_configured_value" ] ||
-			[ -z "$subscription_merged_value" ] || [ -z "$runtime_ok" ]; then
+		snapshot_flags="$(jsonfilter -i "$snapshot" \
+			-e '@.ok' \
+			-e '@.status.components.base_assets.installed' \
+			-e '@.status.components.mihomo.installed' \
+			-e '@.status.components.dashboard.installed' \
+			-e '@.status.config.runtime_profile.exists' \
+			-e '@.status.config.runtime_profile.user_profile_exists' \
+			-e '@.status.subscription.configured' \
+			-e '@.status.subscription.merged.exists' \
+			-e '@.status.runtime.running' 2>/dev/null)" || snapshot_flags=""
+		if ! {
+			IFS= read -r snapshot_ok &&
+			IFS= read -r base_assets_ok &&
+			IFS= read -r mihomo_ok &&
+			IFS= read -r dashboard_ok &&
+			IFS= read -r runtime_profile_exists &&
+			IFS= read -r user_profile_exists &&
+			IFS= read -r subscription_configured_value &&
+			IFS= read -r subscription_merged_value &&
+			IFS= read -r runtime_ok &&
+			! IFS= read -r extra
+		} <<EOF
+$snapshot_flags
+EOF
+		then
+			snapshot_ok=""
+		fi
+		if [ "$snapshot_ok" != true ] || ! status_booleans_valid "$base_assets_ok" "$mihomo_ok" "$dashboard_ok" \
+			"$runtime_profile_exists" "$user_profile_exists" "$subscription_configured_value" "$subscription_merged_value" "$runtime_ok"; then
 			rm -f "$snapshot" "$snapshot_error"
 			fail_with_details "core_status_invalid" "localClash 核心状态回复缺少必要字段；配置、组件、订阅和运行时状态均未知。工作区未被判定为已重置。" '"core":{"installed":true,"path":"'"$(json_escape "$CORE")"'","state":"unavailable"}'
 			return 1
 		fi
 
-		core_version="$(jsonfilter -i "$snapshot" -e '@.status.components.localclash.version' 2>/dev/null || true)"
-		base_assets_path="$(jsonfilter -i "$snapshot" -e '@.status.components.base_assets.path' 2>/dev/null || printf '%s' "$STATE_DIR")"
-		base_assets_missing="$(jsonfilter -i "$snapshot" -e '@.status.components.base_assets.missing[*]' 2>/dev/null | tr '\n' ' ' | sed 's/[[:space:]]*$//')"
-		base_assets_policy="$(jsonfilter -i "$snapshot" -e '@.status.components.base_assets.policy' 2>/dev/null || true)"
-		base_assets_template="$(jsonfilter -i "$snapshot" -e '@.status.components.base_assets.default_template' 2>/dev/null || true)"
-		base_assets_rule_source_dir="$(jsonfilter -i "$snapshot" -e '@.status.components.base_assets.rule_source_dir' 2>/dev/null || true)"
-		base_assets_patch_count="$(jsonfilter -i "$snapshot" -e '@.status.components.base_assets.default_patch_count' 2>/dev/null || printf 0)"
+		# jsonfilter shell-quotes the values for these fixed export names.
+		snapshot_fields="$(jsonfilter -i "$snapshot" \
+			-e 'core_version=@.status.components.localclash.version' \
+			-e 'base_assets_path=@.status.components.base_assets.path' \
+			-e 'base_assets_missing=@.status.components.base_assets.missing[*]' \
+			-e 'base_assets_policy=@.status.components.base_assets.policy' \
+			-e 'base_assets_template=@.status.components.base_assets.default_template' \
+			-e 'base_assets_rule_source_dir=@.status.components.base_assets.rule_source_dir' \
+			-e 'base_assets_patch_count=@.status.components.base_assets.default_patch_count' \
+			-e 'base_assets_patches_ok=@.status.components.base_assets.default_patches_installed' \
+			-e 'runtime_profile_path=@.status.config.runtime_profile.path' \
+			-e 'runtime_profile_mode=@.status.config.runtime_profile.mode' \
+			-e 'runtime_profile_core=@.status.config.runtime_profile.core' \
+			-e 'runtime_profile_core_path=@.status.config.runtime_profile.core_path' \
+			-e 'runtime_profile_source=@.status.config.runtime_profile.runtime_source' \
+			-e 'user_profile_path=@.status.config.runtime_profile.user_profile_path' 2>/dev/null)" || true
+		eval "$snapshot_fields"
+
 		case "$base_assets_patch_count" in ''|*[!0-9]*) base_assets_patch_count=0 ;; esac
-		base_assets_patches_ok="$(jsonfilter -i "$snapshot" -e '@.status.components.base_assets.default_patches_installed' 2>/dev/null || printf false)"
-		case "$base_assets_patches_ok" in true|false) ;; *) base_assets_patches_ok=false ;; esac
+		case "$base_assets_patches_ok" in 1|true) base_assets_patches_ok=true ;; *) base_assets_patches_ok=false ;; esac
 		if [ "$base_assets_patch_count" -gt 0 ]; then
 			base_assets_template="patch_set"
 		fi
 		base_assets='"base_assets":{"installed":'"$base_assets_ok"',"path":"'"$(json_escape "$base_assets_path")"'","source":"localclash-core","missing":"'"$(json_escape "$base_assets_missing")"'","policy":"'"$(json_escape "$base_assets_policy")"'","default_template":"'"$(json_escape "$base_assets_template")"'","rule_source_dir":"'"$(json_escape "$base_assets_rule_source_dir")"'","default_patch_count":'"$base_assets_patch_count"',"default_patches_installed":'"$base_assets_patches_ok"'}'
 
-		runtime_profile_path="$(jsonfilter -i "$snapshot" -e '@.status.config.runtime_profile.path' 2>/dev/null || true)"
-		runtime_profile_mode="$(jsonfilter -i "$snapshot" -e '@.status.config.runtime_profile.mode' 2>/dev/null || true)"
-		runtime_profile_core="$(jsonfilter -i "$snapshot" -e '@.status.config.runtime_profile.core' 2>/dev/null || true)"
-		runtime_profile_core_path="$(jsonfilter -i "$snapshot" -e '@.status.config.runtime_profile.core_path' 2>/dev/null || true)"
-		runtime_profile_source="$(jsonfilter -i "$snapshot" -e '@.status.config.runtime_profile.runtime_source' 2>/dev/null || true)"
-		user_profile_path="$(jsonfilter -i "$snapshot" -e '@.status.config.runtime_profile.user_profile_path' 2>/dev/null || true)"
 		runtime_profile='"runtime_profile":{"path":"'"$(json_escape "$runtime_profile_path")"'","exists":'"$runtime_profile_exists"',"mode":"'"$(json_escape "$runtime_profile_mode")"'","core":"'"$(json_escape "$runtime_profile_core")"'","core_path":"'"$(json_escape "$runtime_profile_core_path")"'","runtime_source":"'"$(json_escape "$runtime_profile_source")"'","user_profile_path":"'"$(json_escape "$user_profile_path")"'","user_profile_exists":'"$user_profile_exists"'}'
 		if [ "$subscription_configured_value" = true ] && [ "$subscription_merged_value" = true ]; then subscription_ok=true; else subscription_ok=false; fi
 		rm -f "$snapshot" "$snapshot_error"
@@ -2752,7 +3176,7 @@ component_update() {
 }
 
 one_click_update_state_dir() {
-	printf '/tmp/localclash-one-click-update.%s\n' "$$"
+	printf '/tmp/localclash-one-click-update.%s\n' "${1:-$$}"
 }
 
 one_click_update_write_state() {
@@ -2896,7 +3320,7 @@ one_click_update_resume() {
 }
 
 start_one_click_update() {
-	local result rc bg_pid payload
+	local result rc bg_pid payload task_id
 	clear_stale_lock
 	if [ -d "$LOCK_DIR" ]; then
 		printf '{"ok":true,"started":false,"running":true,"summary":"另一个 localClash 任务正在运行。"}\n'
@@ -2906,7 +3330,8 @@ start_one_click_update() {
 	rm -f "$TASK_STATUS" "$TASK_RESULT" "$TASK_INPUT" "$TASK_PID"
 	: > "$LOG"
 	write_versioned_payload "$payload" > "$TASK_INPUT"
-	write_task_running "一键更新任务正在运行。" "one_click_update"
+	task_id="one-click.$(now_epoch).$$"
+	write_task_running "一键更新任务正在运行。" "one_click_update" "$task_id"
 	log_line "一键更新：已加入后台任务队列"
 	(
 		result="$("$0" call one_click_update_run 2>>"$LOG")"
@@ -2921,7 +3346,7 @@ start_one_click_update() {
 	) >/dev/null 2>&1 &
 	bg_pid="$!"
 	write_task_pid "$bg_pid"
-	ok '"started":true,"running":true,"summary":"一键更新任务已启动。准备阶段不会停止当前运行时；只有最终切换运行时时可能短暂断网。"'
+	ok '"started":true,"running":true,"task_id":"'"$task_id"'","summary":"一键更新任务已启动。准备阶段不会停止当前运行时；只有最终切换运行时时可能短暂断网。"'
 }
 
 one_click_update_failure_reconcile() {
@@ -3064,6 +3489,7 @@ one_click_update_failure_result() {
 }
 
 one_click_update_run() {
+	local prefer_mihomo_update=0
 	local tmpdir payload snapshot version sync_default_policy runtime_was_running takeover_was_effective profile_mode luci_changed subscription_ready subscription_refresh_json policy_template_sync_json custom_sites_preservation custom_sites_before_fields custom_sites_after_fields mihomo_changed dashboard_changed runtime_recovered takeover_recovered mcp_healthy current_mode current_core software_checkpoint_json material_checkpoint_json
 	tmpdir="$(one_click_update_state_dir)"
 	if [ "${ONE_CLICK_UPDATE_RESUME:-0}" = "1" ]; then
@@ -3190,6 +3616,7 @@ one_click_update_run() {
 			rm -rf "$tmpdir"
 			return 1
 		fi
+		[ "$runtime_was_running" != true ] || prefer_mihomo_update=1
 		log_line "一键更新：准备阶段开始，当前运行时保持不动"
 		if ! run_with_heartbeat "一键更新：正在更新 LuCI 界面" "$tmpdir/luci.json" luci_update; then
 			log_line "一键更新：LuCI 更新失败"
@@ -3221,11 +3648,12 @@ one_click_update_run() {
 			return 1
 		fi
 	fi
+	[ "$runtime_was_running" != true ] || prefer_mihomo_update=1
 	one_click_update_continue "$tmpdir" "$sync_default_policy" "$runtime_was_running" "$takeover_was_effective" "$profile_mode"
 }
 
 one_click_update_continue() {
-	local tmpdir runtime_was_running takeover_was_effective profile_mode result_file recovery_file rc recovery_rc mihomo_update_failed
+	local tmpdir runtime_was_running takeover_was_effective profile_mode result_file recovery_file rc recovery_rc mihomo_update_failed mihomo_stage_dir
 	tmpdir="$1"
 	runtime_was_running="$3"
 	takeover_was_effective="$4"
@@ -3233,11 +3661,15 @@ one_click_update_continue() {
 	result_file="/tmp/localclash-one-click-result.$$.json"
 	recovery_file="/tmp/localclash-one-click-recovery.$$.json"
 	mihomo_update_failed=false
+	mihomo_stage_dir=""
 	rm -f "$result_file" "$recovery_file"
 	if one_click_update_continue_execute "$@" > "$result_file"; then
 		rc=0
 	else
 		rc=$?
+	fi
+	if [ -n "$mihomo_stage_dir" ]; then
+		rm -rf "$mihomo_stage_dir"
 	fi
 	if [ "$rc" -eq 0 ] || [ "$mihomo_update_failed" = "true" ]; then
 		cat "$result_file"
@@ -3255,7 +3687,7 @@ one_click_update_continue() {
 }
 
 one_click_update_continue_execute() {
-	local tmpdir sync_default_policy runtime_was_running takeover_was_effective profile_mode subscription_ready subscription_refresh_json policy_template_sync_json custom_sites_preservation custom_sites_before_fields custom_sites_after_fields mihomo_changed dashboard_changed runtime_recovered takeover_recovered mcp_healthy current_mode current_core commit_strategy software_checkpoint_json material_checkpoint_json warnings_json warning_text completion_summary
+	local tmpdir sync_default_policy runtime_was_running takeover_was_effective profile_mode subscription_ready subscription_refresh_json policy_template_sync_json custom_sites_preservation custom_sites_before_fields custom_sites_after_fields mihomo_changed mihomo_candidate dashboard_changed runtime_recovered takeover_recovered mcp_healthy current_mode current_core commit_strategy software_checkpoint_json material_checkpoint_json warnings_json warning_text completion_summary
 	tmpdir="$1"
 	sync_default_policy="$2"
 	runtime_was_running="$3"
@@ -3300,7 +3732,19 @@ one_click_update_continue_execute() {
 		return 1
 	fi
 
-	if ! run_with_heartbeat "一键更新：正在更新 Mihomo 核心" "$tmpdir/mihomo.json" call_core component update mihomo --json; then
+	set --
+	if [ "$runtime_was_running" = "true" ]; then
+		if ! mihomo_stage_dir="$(mktemp -d "$STATE_DIR/.runtime/.one-click-mihomo-XXXXXX")"; then
+			mihomo_update_failed=true
+			fail "mihomo_stage_dir_failed" "无法创建 Mihomo 更新暂存目录。"
+			rm -rf "$tmpdir"
+			return 1
+		fi
+		set -- --stage-dir "$mihomo_stage_dir"
+	fi
+	# Core bounds the whole component update and stalled transfers. A progressing
+	# archive may outlast the ordinary helper step; retain explicit operator limits.
+	if ! run_with_heartbeat_timeout "${LOCALCLASH_TASK_STEP_TIMEOUT:-0}" "一键更新：正在更新 Mihomo 核心" "$tmpdir/mihomo.json" call_core component update mihomo "$@" --json; then
 		# No Mihomo runtime switch has occurred. Do not test or restart the
 		# existing on-disk core, or enter takeover recovery after this failure.
 		mihomo_update_failed=true
@@ -3314,6 +3758,15 @@ one_click_update_continue_execute() {
 		rm -rf "$tmpdir"
 		return 1
 	}
+	mihomo_candidate=""
+	if [ -n "$mihomo_stage_dir" ] && [ "$mihomo_changed" = "true" ]; then
+		mihomo_candidate="$(jsonfilter -i "$tmpdir/mihomo.json" -e '@.status.staged_core' 2>/dev/null || true)"
+		if [ -z "$mihomo_candidate" ]; then
+			fail "component_update_result_invalid" "Mihomo 更新结果缺少暂存的核心路径。"
+			rm -rf "$tmpdir"
+			return 1
+		fi
+	fi
 	log_line "一键更新：Mihomo 核心材料已准备；运行时切换延后到所有材料验证完成后"
 
 	if ! run_with_heartbeat "一键更新：正在更新 Dashboard" "$tmpdir/dashboard.json" call_core component update dashboard --json; then
@@ -3341,7 +3794,7 @@ one_click_update_continue_execute() {
 		return 1
 	}
 	if [ "$subscription_ready" = "true" ] && [ "$sync_default_policy" != "true" ]; then
-		if ! run_with_heartbeat_until_complete "一键更新：正在刷新订阅" "$tmpdir/subscription-refresh.json" call_core subscription refresh --json; then
+		if ! LOCALCLASH_UPDATE_PHASE_FILE="$tmpdir/update-phase" LOCALCLASH_STAGED_MIHOMO="$mihomo_candidate" run_with_heartbeat_until_complete "一键更新：正在刷新订阅" "$tmpdir/subscription-refresh.json" call_core subscription refresh --json; then
 			log_line "一键更新：订阅刷新失败；运行时尚未切换"
 			cat "$tmpdir/subscription-refresh.json"
 			rm -rf "$tmpdir"
@@ -3349,7 +3802,7 @@ one_click_update_continue_execute() {
 		fi
 		subscription_refresh_json="$(cat "$tmpdir/subscription-refresh.json")"
 	elif [ "$subscription_ready" = "true" ]; then
-		subscription_refresh_json='{"ok":true,"changed":false,"deferred":true,"summary":"订阅刷新将与默认策略和能力快照在同一材料事务中提交。"}'
+		subscription_refresh_json='{"ok":true,"changed":false,"deferred":true,"summary":"订阅刷新和线路池准备将随默认策略一起处理。"}'
 		log_line "一键更新：订阅刷新已并入默认策略材料事务"
 	else
 		subscription_refresh_json='{"ok":true,"changed":false,"summary":"未配置订阅，跳过订阅和配置材料检查点。","skipped":true}'
@@ -3405,7 +3858,7 @@ one_click_update_continue_execute() {
   "refresh_subscription": true
 }
 JSON
-		if ! run_with_heartbeat_until_complete "一键更新：正在同步最新默认策略" "$tmpdir/policy-template-sync.json" call_core config apply-template --input "$tmpdir/template-sync.json" --json; then
+		if ! LOCALCLASH_UPDATE_PHASE_FILE="$tmpdir/update-phase" LOCALCLASH_STAGED_MIHOMO="$mihomo_candidate" run_with_heartbeat_until_complete "一键更新：正在同步最新默认策略" "$tmpdir/policy-template-sync.json" call_core config apply-template --input "$tmpdir/template-sync.json" --json; then
 			log_line "一键更新：默认策略同步失败"
 			cat "$tmpdir/policy-template-sync.json"
 			rm -rf "$tmpdir"
@@ -3435,6 +3888,8 @@ JSON
 		log_line "一键更新：未选择同步最新默认策略"
 	fi
 
+	# Older cores complete the subscription transaction without publishing intermediate progress.
+	printf '%s\n' validating > "$tmpdir/update-phase"
 	warning_text="$(jsonfilter -s "$subscription_refresh_json" -e '@.warnings[*]' 2>/dev/null || true)"
 	if [ -n "$warning_text" ]; then
 		warnings_json="$(jsonfilter -s "$subscription_refresh_json" -e '@.warnings')" || {
@@ -3455,7 +3910,11 @@ JSON
 	fi
 
 	if [ "$runtime_was_running" = "true" ] || [ "$subscription_ready" = "true" ]; then
-		if ! run_with_heartbeat "一键更新：正在验证最终 Mihomo 材料" "$tmpdir/config-test.json" call_core mihomo config-test --json; then
+		set --
+		if [ -s "$tmpdir/policy-template-sync.json" ] && [ -n "$(jsonfilter -i "$tmpdir/policy-template-sync.json" -e '@.status.validation.materials_sha256' 2>/dev/null)" ]; then
+			set -- --reuse-from "$tmpdir/policy-template-sync.json"
+		fi
+		if ! LOCALCLASH_STAGED_MIHOMO="$mihomo_candidate" run_with_heartbeat "一键更新：正在验证最终 Mihomo 材料" "$tmpdir/config-test.json" call_core mihomo config-test "$@" --json; then
 			log_line "一键更新：最终 Mihomo 材料验证失败；运行时尚未切换"
 			cat "$tmpdir/config-test.json"
 			rm -rf "$tmpdir"
@@ -3469,7 +3928,8 @@ JSON
 		else
 			commit_strategy=hot_reload
 		fi
-		if ! run_with_heartbeat "一键更新：正在批量提交已验证材料" "$tmpdir/batch-checkpoint.json" runtime_restart_continuity_run "$commit_strategy" "$takeover_was_effective" "$profile_mode" one_click_update_batch; then
+		printf '%s\n' applying > "$tmpdir/update-phase"
+		if ! run_with_heartbeat "一键更新：正在批量提交已验证材料" "$tmpdir/batch-checkpoint.json" runtime_restart_continuity_run "$commit_strategy" "$takeover_was_effective" "$profile_mode" one_click_update_batch "$mihomo_candidate"; then
 			log_line "一键更新：批量材料提交失败"
 			cat "$tmpdir/batch-checkpoint.json"
 			rm -rf "$tmpdir"
@@ -3861,6 +4321,326 @@ custom_sites_transact_run() {
 	custom_sites_transact < "$TASK_INPUT"
 }
 
+pool_schedule_config_value() {
+	"$UCI_BIN" -q get "localclash.pool_schedule.$1" 2>/dev/null || printf '%s\n' "$2"
+}
+
+pool_capability_get() {
+	local result enabled
+	if result="$(call_core config pools --json)"; then
+		enabled="$(jsonfilter -s "$result" -e '@.status.enabled' 2>/dev/null)"
+		case "$enabled" in
+			true|false) printf '%s\n' "$result"; return 0 ;;
+		esac
+	fi
+	if [ "$(jsonfilter -s "$result" -e '@.ok' 2>/dev/null)" = false ]; then
+		printf '%s\n' "$result"
+		return 1
+	fi
+	fail "pool_capability_unavailable" "更新 localClash 核心后可设置线路池开关。"
+	return 1
+}
+
+pool_capability_value() {
+	local result
+	result="$(pool_capability_get)" || {
+		printf '%s\n' "$result"
+		return 1
+	}
+	jsonfilter -s "$result" -e '@.status.enabled' 2>/dev/null
+}
+
+start_pool_setting() {
+	local task payload enabled task_id bg_pid summary
+	task="$1"
+	payload="$(strip_ubus_rpc_session "$(cat)")"
+	enabled="$(jsonfilter -s "$payload" -e '@.enabled' 2>/dev/null)"
+	case "$task:$enabled" in
+		pool_schedule:true|pool_schedule:false) summary="正在后台保存线路池定时设置。" ;;
+		pool_capability:true) summary="正在后台进行首次线路池筛选，完成后自动应用。" ;;
+		pool_capability:false) summary="正在后台关闭线路池。" ;;
+		*) fail "pool_capability_enabled_invalid" "请选择是否启用线路池。"; return 1 ;;
+	esac
+	clear_stale_lock
+	if ! mkdir "$LOCK_DIR" 2>/dev/null; then
+		fail "task_locked" "另一个 localClash 操作正在运行，请稍后再试。"
+		return 1
+	fi
+	printf '%s\n' "$$" > "$LOCK_DIR/pid"
+	if task_pid_alive; then
+		rm -rf "$LOCK_DIR"
+		fail "task_locked" "另一个 localClash 后台任务正在收尾，请稍后再试。"
+		return 1
+	fi
+	task_id="$(now_epoch)-$$"
+	rm -f "$TASK_RESULT" "$TASK_INPUT" "$TASK_PID"
+	: > "$LOG"
+	if ! printf '%s\n' "$payload" > "$TASK_INPUT" || ! write_task_running "$summary" "$task" "$task_id" "$enabled"; then
+		rm -rf "$LOCK_DIR"
+		fail "task_status_write_failed" "无法记录线路池任务。"
+		return 1
+	fi
+	"$HELPER_SELF" call pool_setting_run "$task_id" "$enabled" </dev/null >>"$LOG" 2>&1 &
+	bg_pid="$!"
+	write_task_pid "$bg_pid"
+	printf '%s\n' "$bg_pid" > "$LOCK_DIR/pid"
+	ok '"started":true,"running":true,"task":"'"$task"'","task_id":"'"$task_id"'","cancellable":false'
+}
+
+apply_pool_capability() {
+	local result enabled
+	enabled="$1"
+	if ! result="$(call_core config pools --enabled "$enabled" --json)"; then
+		if [ "$(jsonfilter -s "$result" -e '@.ok' 2>/dev/null)" = false ]; then
+			printf '%s\n' "$result"
+		else
+			fail "pool_capability_apply_failed" "应用线路池设置失败，请检查任务日志。"
+		fi
+		return 1
+	fi
+	if [ "$(jsonfilter -s "$result" -e '@.status.enabled' 2>/dev/null)" != "$enabled" ]; then
+		fail "pool_capability_readback_failed" "无法确认线路池设置已应用。"
+		return 1
+	fi
+	if [ -x "$POOL_SCHEDULER_SERVICE" ] &&
+		! pool_schedule_service_apply "$(pool_schedule_config_value enabled 0)" >>"$LOG" 2>&1; then
+		ok '"summary":"线路池设置已应用，定时更新服务未能同步。","schedule_applied":false,"pool_config":'"$result"
+		return 0
+	fi
+	printf '%s\n' "$result"
+}
+
+pool_setting_run() {
+	local task_id enabled waited result rc
+	task_id="$1"
+	enabled="$2"
+	waited=0
+	while [ "$(cat "$LOCK_DIR/pid" 2>/dev/null)" != "$$" ]; do
+		[ "$waited" -lt 5 ] || return 1
+		waited=$((waited + 1))
+		sleep 1
+	done
+	trap '[ "$(cat "$LOCK_DIR/pid" 2>/dev/null)" != "$$" ] || rm -rf "$LOCK_DIR"' EXIT
+	trap 'exit 143' INT TERM
+	[ -n "$task_id" ] && [ "$(jsonfilter -i "$TASK_STATUS" -e '@.task_id' 2>/dev/null)" = "$task_id" ] || return 1
+	case "$enabled" in true|false) ;; *) return 1 ;; esac
+	log_line "线路池：开始后台任务 task_id=$task_id enabled=$enabled"
+	case "$(task_name)" in
+		pool_capability) result="$(apply_pool_capability "$enabled")"; rc=$? ;;
+		pool_schedule) result="$(pool_schedule_set < "$TASK_INPUT")"; rc=$? ;;
+		*) return 1 ;;
+	esac
+	printf '%s\n' "$result" > "$TASK_RESULT"
+	write_task_done "$rc" "$result" || return 1
+	rm -f "$TASK_PID"
+	log_line "线路池：后台任务结束 task_id=$task_id exit_code=$rc"
+	return "$rc"
+}
+
+pool_schedule_period_valid() {
+	case "$1" in 5m|15m|30m|1h|daily-08) return 0 ;; esac
+	return 1
+}
+
+pool_worker_features() {
+	local arch worker
+	arch="$(router_arch)" || return 1
+	worker="$STATE_DIR/bin/linux-$arch/localclash-pools"
+	[ -x "$worker" ] || return 1
+	"$worker" features 2>/dev/null
+}
+
+pool_enhanced_filter_available() {
+	local features
+	features="$(pool_worker_features)" || return 1
+	[ "$(jsonfilter -s "$features" -e '@.enhanced_filter' 2>/dev/null)" = true ]
+}
+
+pool_schedule_get() {
+	local enabled period enhanced_filter enhanced_filter_available enhanced_chatgpt_streaming smtp_pool youtube_bulk bulk_measured bulk_reserves features available arch status_file next_run last_run outcome communication_test_protocol
+	command -v "$UCI_BIN" >/dev/null 2>&1 || {
+		fail "uci_missing" "缺少 uci，无法读取线路池定时更新设置。"
+		return 1
+	}
+	enabled="$(pool_schedule_config_value enabled 0)"
+	period="$(pool_schedule_config_value period 15m)"
+	enhanced_filter="$(pool_schedule_config_value enhanced_filter 0)"
+	case "$enhanced_filter" in
+		0) enhanced_filter=false ;;
+		1) enhanced_filter=true ;;
+		*) fail "pool_enhanced_filter_invalid" "篩選增強配置无效。"; return 1 ;;
+	esac
+	case "$enabled" in
+		0) enabled=false ;;
+		1) enabled=true ;;
+		*) fail "pool_schedule_enabled_invalid" "线路池定时更新配置无效。"; return 1 ;;
+	esac
+	pool_schedule_period_valid "$period" || {
+		fail "pool_schedule_period_invalid" "线路池更新周期无效。"
+		return 1
+	}
+	available=false
+	if arch="$(router_arch)" && [ -x "$STATE_DIR/bin/linux-$arch/localclash-pools" ]; then
+		available=true
+	fi
+	enhanced_filter_available=false
+	enhanced_chatgpt_streaming=false
+	smtp_pool=false
+	youtube_bulk=false
+	communication_test_protocol=0
+	if features="$(pool_worker_features)" && \
+		[ "$(jsonfilter -s "$features" -e '@.enhanced_filter' 2>/dev/null)" = true ]; then
+		[ "$(jsonfilter -s "$features" -e '@.smtp_pool' 2>/dev/null)" != true ] || smtp_pool=true
+		[ "$(jsonfilter -s "$features" -e '@.youtube_bulk' 2>/dev/null)" != true ] || youtube_bulk=true
+		communication_test_protocol="$(jsonfilter -s "$features" -e '@.communication_test_protocol' 2>/dev/null || true)"
+		case "$communication_test_protocol" in *[!0-9]*|'') communication_test_protocol=0 ;; esac
+		enhanced_filter_available=true
+		if [ "$(jsonfilter -s "$features" -e '@.enhanced_chatgpt_streaming' 2>/dev/null)" = true ]; then
+			enhanced_chatgpt_streaming=true
+		fi
+	fi
+	status_file="$STATE_DIR/.runtime/mihomo/qualified-pools/schedule.json"
+	outcome=
+	bulk_measured=null
+	bulk_reserves=null
+	if [ -r "$status_file" ]; then
+		bulk_measured="$(jsonfilter -i "$status_file" -e '@.youtube_bulk.measured' 2>/dev/null)" || bulk_measured=
+		bulk_reserves="$(jsonfilter -i "$status_file" -e '@.youtube_bulk.reserves' 2>/dev/null)" || bulk_reserves=
+		case "$bulk_measured" in *[!0-9]*|'') bulk_measured=null ;; esac
+		case "$bulk_reserves" in *[!0-9]*|'') bulk_reserves=null ;; esac
+		next_run="$(jsonfilter -i "$status_file" -e '@.next_run_at' 2>/dev/null || true)"
+		last_run="$(jsonfilter -i "$status_file" -e '@.last_run_at' 2>/dev/null || true)"
+		if [ -n "$last_run" ]; then
+			outcome=success
+			if [ -n "$(jsonfilter -i "$status_file" -e '@.error' 2>/dev/null || true)" ]; then
+				outcome=error
+			fi
+		fi
+	fi
+	if [ "$enabled" != true ] || ! "$POOL_SCHEDULER_SERVICE" running >/dev/null 2>&1 || [ "$(pool_capability_value)" != true ]; then
+		next_run=
+	fi
+	printf '{"ok":true,"available":%s,"enhanced_filter_available":%s,"enhanced_chatgpt_streaming":%s,"smtp_pool":%s,"youtube_bulk":%s,"communication_test_protocol":%s,"bulk_measured":%s,"bulk_reserves":%s,"schedule":{"enabled":%s,"period":"%s","enhanced_filter":%s},"next_run_at":"%s","last_run_at":"%s","outcome":"%s"}\n' \
+		"$available" "$enhanced_filter_available" "$enhanced_chatgpt_streaming" "$smtp_pool" "$youtube_bulk" "$communication_test_protocol" "$bulk_measured" "$bulk_reserves" "$enabled" "$period" "$enhanced_filter" "$(json_escape "$next_run")" "$(json_escape "$last_run")" "$outcome"
+}
+
+pool_sync_enhanced_render() {
+	local status current desired features
+	status="$(pool_capability_get)" || return 1
+	current="$(jsonfilter -s "$status" -e '@.status.enhanced_filter' 2>/dev/null)" || current=
+	case "$current" in true|false) ;; *) return 0 ;; esac
+	desired=false
+	if [ "$1" = 1 ] && [ "$(pool_schedule_config_value enhanced_filter 0)" = 1 ]; then
+		features="$(pool_worker_features)" || features=
+		[ "$(jsonfilter -s "$features" -e '@.youtube_bulk' 2>/dev/null)" != true ] || desired=true
+	fi
+	[ "$current" = "$desired" ] || call_core config pools --enhanced-filter "$desired" --json >/dev/null
+}
+
+pool_schedule_service_apply() {
+	local pool_enabled=false
+	pool_sync_enhanced_render "$1" || return 1
+	if [ "$1" = 1 ]; then
+		pool_enabled="$(pool_capability_value)" || return 1
+	fi
+	if [ "$pool_enabled" = true ]; then
+		LOCALCLASH_STATE_DIR="$STATE_DIR" "$POOL_SCHEDULER_SERVICE" enable &&
+			LOCALCLASH_STATE_DIR="$STATE_DIR" "$POOL_SCHEDULER_SERVICE" restart
+	else
+		if "$POOL_SCHEDULER_SERVICE" running; then
+			"$POOL_SCHEDULER_SERVICE" stop || return 1
+		fi
+		"$POOL_SCHEDULER_SERVICE" disable
+	fi
+}
+
+pool_schedule_set() {
+	local payload enabled period enhanced_filter pool_enabled arch previous_section previous_enabled previous_period previous_enhanced_filter rollback_rc
+	payload="$(strip_ubus_rpc_session "$(cat)")"
+	enabled="$(jsonfilter -s "$payload" -e '@.enabled' 2>/dev/null || true)"
+	period="$(jsonfilter -s "$payload" -e '@.period' 2>/dev/null || true)"
+	enhanced_filter="$(jsonfilter -s "$payload" -e '@.enhanced_filter' 2>/dev/null || true)"
+	case "$enhanced_filter" in
+		true) enhanced_filter=1 ;;
+		false) enhanced_filter=0 ;;
+		'') enhanced_filter="$(pool_schedule_config_value enhanced_filter 0)" ;;
+		*) fail "pool_enhanced_filter_invalid" "请选择是否启用篩選增強。"; return 1 ;;
+	esac
+	case "$enhanced_filter" in
+		0|1) ;;
+		*) fail "pool_enhanced_filter_invalid" "篩選增強配置无效。"; return 1 ;;
+	esac
+	case "$enabled" in
+		true) enabled=1 ;;
+		false) enabled=0 ;;
+		*) fail "pool_schedule_enabled_invalid" "请选择是否启用线路池定时更新。"; return 1 ;;
+	esac
+	pool_schedule_period_valid "$period" || {
+		fail "pool_schedule_period_invalid" "请选择支持的线路池更新周期。"
+		return 1
+	}
+	[ -x "$POOL_SCHEDULER_SERVICE" ] && command -v "$UCI_BIN" >/dev/null 2>&1 || {
+		fail "pool_scheduler_service_missing" "线路池定时更新服务未安装。"
+		return 1
+	}
+	if [ "$enhanced_filter" = 1 ] && [ "$enabled" = 1 ] && ! pool_enhanced_filter_available; then
+		fail "pool_enhanced_filter_unavailable" "请先更新 localClash 基础资产，再启用篩選增強。"
+		return 1
+	fi
+	if [ "$enabled" = 1 ]; then
+		pool_enabled="$(pool_capability_value)" || {
+			printf '%s\n' "$pool_enabled"
+			return 1
+		}
+		if [ "$pool_enabled" = true ] && { ! arch="$(router_arch)" || [ ! -x "$STATE_DIR/bin/linux-$arch/localclash-pools" ]; }; then
+			fail "pool_worker_missing" "请先更新 localClash 核心和基础资产，再启用线路池定时更新。"
+			return 1
+		fi
+	fi
+	previous_section="$("$UCI_BIN" -q get localclash.pool_schedule 2>/dev/null)" || previous_section=
+	previous_enabled="$("$UCI_BIN" -q get localclash.pool_schedule.enabled 2>/dev/null)" || previous_enabled=
+	previous_period="$("$UCI_BIN" -q get localclash.pool_schedule.period 2>/dev/null)" || previous_period=
+	previous_enhanced_filter="$("$UCI_BIN" -q get localclash.pool_schedule.enhanced_filter 2>/dev/null)" || previous_enhanced_filter=
+	if "$UCI_BIN" -q set localclash.pool_schedule=pool_schedule &&
+		"$UCI_BIN" -q set "localclash.pool_schedule.enabled=$enabled" &&
+		"$UCI_BIN" -q set "localclash.pool_schedule.period=$period" &&
+		"$UCI_BIN" -q set "localclash.pool_schedule.enhanced_filter=$enhanced_filter" &&
+		"$UCI_BIN" -q commit localclash &&
+		pool_schedule_service_apply "$enabled" >/dev/null 2>&1; then
+		pool_schedule_get
+		return $?
+	fi
+	rollback_rc=0
+	if [ -n "$previous_section" ]; then
+		"$UCI_BIN" -q set "localclash.pool_schedule=$previous_section" || rollback_rc=1
+		if [ -n "$previous_enabled" ]; then
+			"$UCI_BIN" -q set "localclash.pool_schedule.enabled=$previous_enabled" || rollback_rc=1
+		else
+			"$UCI_BIN" -q delete localclash.pool_schedule.enabled || true
+		fi
+		if [ -n "$previous_period" ]; then
+			"$UCI_BIN" -q set "localclash.pool_schedule.period=$previous_period" || rollback_rc=1
+		else
+			"$UCI_BIN" -q delete localclash.pool_schedule.period || true
+		fi
+		if [ -n "$previous_enhanced_filter" ]; then
+			"$UCI_BIN" -q set "localclash.pool_schedule.enhanced_filter=$previous_enhanced_filter" || rollback_rc=1
+		else
+			"$UCI_BIN" -q delete localclash.pool_schedule.enhanced_filter || true
+		fi
+	else
+		"$UCI_BIN" -q delete localclash.pool_schedule || true
+	fi
+	"$UCI_BIN" -q commit localclash || rollback_rc=1
+	pool_schedule_service_apply "${previous_enabled:-0}" >/dev/null 2>&1 || rollback_rc=1
+	if [ "$rollback_rc" = 0 ]; then
+		fail "pool_schedule_save_failed" "线路池定时更新设置保存失败，已恢复原设置。"
+	else
+		fail "pool_schedule_rollback_failed" "线路池定时更新设置保存失败，原设置恢复不完整。"
+	fi
+	return 1
+}
+
 subscription_schedule_config() {
 	local enabled update_hour
 	command -v "$UCI_BIN" >/dev/null 2>&1 || {
@@ -3907,7 +4687,8 @@ subscription_schedule_json_file() {
 }
 
 subscription_schedule_get() {
-	local config last_run runtime runtime_pid
+	local config last_run runtime runtime_pid saved_fields
+	saved_fields="${1:-}"
 	config="$(subscription_schedule_config)" || {
 		printf '%s\n' "$config"
 		return 1
@@ -3927,7 +4708,7 @@ subscription_schedule_get() {
 			*) kill -0 "$runtime_pid" 2>/dev/null || { rm -f "$SUBSCRIPTION_SCHEDULE_RUNTIME"; runtime=null; } ;;
 		esac
 	fi
-	printf '{"ok":true,"schedule":%s,"last_run":%s,"runtime":%s}\n' "$config" "$last_run" "$runtime"
+	ok "${saved_fields}\"schedule\":$config,\"last_run\":$last_run,\"runtime\":$runtime"
 }
 
 subscription_schedule_write_file() {
@@ -4040,7 +4821,7 @@ subscription_schedule_takeover_readback() {
 }
 
 subscription_schedule_run_locked() {
-	local source tmpdir started runtime_before pid_before running takeover_before profile_before refresh_state hot_reload_ready config_sha restart_error reloaded strategy restart_sha pid_after completed result
+	local source tmpdir started runtime_before pid_before running takeover_before profile_before refresh_state hot_reload_ready config_sha restart_error reloaded strategy restart_sha pid_after completed result warnings_json
 	source="$1"
 	started="$(now_epoch)"
 	tmpdir="$(mktemp -d /tmp/localclash-subscription-schedule.XXXXXX)" || {
@@ -4096,6 +4877,8 @@ subscription_schedule_run_locked() {
 		return 1
 	fi
 	mv "$tmpdir/refresh-response.json" "$tmpdir/refresh.json"
+	warnings_json="$(jsonfilter -i "$tmpdir/refresh.json" -e '@.result.structuredContent.warnings' 2>/dev/null || true)"
+	warnings_json="${warnings_json:-[]}"
 	refresh_state="$(jsonfilter -i "$tmpdir/refresh.json" -e '@.result.structuredContent.localclash_config.state' 2>/dev/null || true)"
 	hot_reload_ready="$(jsonfilter -i "$tmpdir/refresh.json" -e '@.result.structuredContent.localclash_config.hot_reload_ready' 2>/dev/null || true)"
 	if [ "$hot_reload_ready" != true ]; then
@@ -4122,7 +4905,7 @@ subscription_schedule_run_locked() {
 
 	if [ "$running" = false ]; then
 		completed="$(now_epoch)"
-		result='{"version":1,"ok":true,"source":"'"$(json_escape "$source")"'","outcome":"pending_next_start","stage":"complete","message":"订阅已刷新并通过配置验证；运行时原本未启动，未执行热加载。","started_at":'"$started"',"completed_at":'"$completed"',"runtime_was_running":false,"config_sha256":"'"$(json_escape "$config_sha")"'"}'
+		result='{"version":1,"ok":true,"source":"'"$(json_escape "$source")"'","outcome":"pending_next_start","stage":"complete","message":"订阅配置已通过验证，将在运行时下次启动时使用。","started_at":'"$started"',"completed_at":'"$completed"',"runtime_was_running":false,"config_sha256":"'"$(json_escape "$config_sha")"'","warnings":'"$warnings_json"'}'
 		rm -rf "$tmpdir"
 		subscription_schedule_finish "$result"
 		return 0
@@ -4136,7 +4919,7 @@ subscription_schedule_run_locked() {
 			pid_after="$(jsonfilter -i "$tmpdir/indeterminate-runtime.json" -e '@.result.structuredContent.pid' 2>/dev/null || true)"
 			if [ "$pid_after" = "$pid_before" ] && subscription_schedule_takeover_readback "$tmpdir/indeterminate-takeover.json" "$takeover_before" "$profile_before"; then
 				completed="$(now_epoch)"
-				result='{"version":1,"ok":true,"source":"'"$(json_escape "$source")"'","outcome":"reloaded_after_indeterminate_call","stage":"complete","message":"MCP 热加载调用结果不确定，但运行时语义读回已确认新订阅配置生效。","started_at":'"$started"',"completed_at":'"$completed"',"runtime_was_running":true,"pid":'"$pid_after"',"config_sha256":"'"$(json_escape "$config_sha")"'","takeover_effective":'"$takeover_before"',"profile_mode":"'"$(json_escape "$profile_before")"'","warning":"'"$(json_escape "$restart_error")"'"}'
+				result='{"version":1,"ok":true,"source":"'"$(json_escape "$source")"'","outcome":"reloaded_after_indeterminate_call","stage":"complete","message":"MCP 热加载调用结果不确定，但运行时语义读回已确认新订阅配置生效。","started_at":'"$started"',"completed_at":'"$completed"',"runtime_was_running":true,"pid":'"$pid_after"',"config_sha256":"'"$(json_escape "$config_sha")"'","takeover_effective":'"$takeover_before"',"profile_mode":"'"$(json_escape "$profile_before")"'","warning":"'"$(json_escape "$restart_error")"'","warnings":'"$warnings_json"'}'
 				rm -rf "$tmpdir"
 				subscription_schedule_finish "$result"
 				return 0
@@ -4174,7 +4957,7 @@ subscription_schedule_run_locked() {
 		return 1
 	fi
 	completed="$(now_epoch)"
-	result='{"version":1,"ok":true,"source":"'"$(json_escape "$source")"'","outcome":"reloaded","stage":"complete","message":"订阅已刷新、验证并热加载，运行时读回成功。","started_at":'"$started"',"completed_at":'"$completed"',"runtime_was_running":true,"pid":'"$pid_after"',"config_sha256":"'"$(json_escape "$config_sha")"'","refresh_state":"'"$(json_escape "$refresh_state")"'","takeover_effective":'"$takeover_before"',"profile_mode":"'"$(json_escape "$profile_before")"'"}'
+	result='{"version":1,"ok":true,"source":"'"$(json_escape "$source")"'","outcome":"reloaded","stage":"complete","message":"订阅配置已验证并热加载，运行时读回成功。","started_at":'"$started"',"completed_at":'"$completed"',"runtime_was_running":true,"pid":'"$pid_after"',"config_sha256":"'"$(json_escape "$config_sha")"'","refresh_state":"'"$(json_escape "$refresh_state")"'","takeover_effective":'"$takeover_before"',"profile_mode":"'"$(json_escape "$profile_before")"'","warnings":'"$warnings_json"'}'
 	rm -rf "$tmpdir"
 	subscription_schedule_finish "$result"
 }
@@ -4278,7 +5061,7 @@ subscription_schedule_set() {
 		fi
 		return 1
 	fi
-	printf '{"ok":true,"changed":true,"schedule":{"enabled":%s,"update_hour":%s},"summary":"订阅定时更新配置已保存。"}\n' "$enabled" "$update_hour"
+	subscription_schedule_get '"changed":true,"summary":"订阅定时更新配置已保存。",'
 }
 
 start_subscription_schedule_run() {
@@ -4366,7 +5149,7 @@ subscription_save_refresh_file() {
 }
 
 subscription_setup_file() {
-	local input tmpdir restart_json
+	local input tmpdir restart_json warnings_json
 	input="$1"
 	tmpdir="$(mktemp -d /tmp/localclash-subscription.XXXXXX)" || {
 		fail "tmpdir_failed" "无法创建临时订阅目录。"
@@ -4400,10 +5183,11 @@ subscription_setup_file() {
 		return 1
 	fi
 	restart_json="$(cat "$tmpdir/restart.json")"
+	warnings_json="$(jsonfilter -i "$tmpdir/refresh.json" -e '@.warnings' 2>/dev/null || true)"
 
 	rm -rf "$tmpdir"
 	log_line "订阅设置：已完成"
-	printf '{"ok":true,"changed":true,"summary":"订阅已保存、刷新，配置已生成，运行时已重启并验证生效。","runtime_restart":%s,"next_actions":[]}\n' "$restart_json"
+	printf '{"ok":true,"changed":true,"summary":"订阅已保存，配置已生成，运行时已重启并验证生效。","runtime_restart":%s,"warnings":%s,"next_actions":[]}\n' "$restart_json" "${warnings_json:-[]}"
 }
 
 write_bootstrap_subscription_input() {
@@ -4509,7 +5293,7 @@ reset() {
 }
 
 bootstrap_core() {
-	local arch tmpdir manifest binary asset_url asset_sha asset_version tmp_core service_result
+	local arch tmpdir manifest binary asset_url asset_sha asset_version tmp_core service_result changed summary
 	log_line "核心初始化：开始"
 	if ! command -v jsonfilter >/dev/null 2>&1; then
 		log_line "核心初始化：缺少 jsonfilter"
@@ -4543,24 +5327,31 @@ bootstrap_core() {
 		fail "manifest_asset_missing" "Release 清单中没有匹配此路由器的 Linux 二进制文件。"
 		return 1
 	fi
-	log_line "核心初始化：正在下载 localClash 核心 ${asset_version}（${arch}）"
-	if ! fetch_url_verified "$asset_url" "$binary" "$asset_sha"; then
-		rm -rf "$tmpdir"
-		log_line "核心初始化：核心下载失败"
-		fail "core_download_failed" "无法下载 localClash 核心二进制文件。"
-		return 1
-	fi
-	log_line "核心初始化：sha256 校验通过"
-	chmod 755 "$binary"
-	mkdir -p "$(dirname "$CORE")"
-	tmp_core="$CORE.tmp.$$"
-	log_line "核心初始化：正在安装 localClash 核心"
-	if ! cp "$binary" "$tmp_core" || ! chmod 755 "$tmp_core" || ! mv "$tmp_core" "$CORE"; then
-		rm -f "$tmp_core"
-		rm -rf "$tmpdir"
-		log_line "核心初始化：核心安装失败"
-		fail "core_install_failed" "无法安装 localClash 核心二进制文件。"
-		return 1
+	if core_installed && [ "$(sha256sum "$CORE" 2>/dev/null | cut -d ' ' -f 1)" = "$asset_sha" ]; then
+		changed=false
+		summary="localClash 核心已是当前版本。"
+		log_line "核心初始化：已安装的核心与 Release SHA-256 一致"
+	else
+		changed=true
+		summary="localClash 核心已安装。"
+		log_line "核心初始化：正在下载 localClash 核心 ${asset_version}（${arch}）"
+		if ! fetch_url_verified "$asset_url" "$binary" "$asset_sha"; then
+			rm -rf "$tmpdir"
+			log_line "核心初始化：核心下载失败"
+			fail "core_download_failed" "无法下载 localClash 核心二进制文件。"
+			return 1
+		fi
+		log_line "核心初始化：sha256 校验通过"
+		mkdir -p "$(dirname "$CORE")"
+		tmp_core="$CORE.tmp.$$"
+		log_line "核心初始化：正在安装 localClash 核心"
+		if ! cp "$binary" "$tmp_core" || ! chmod 755 "$tmp_core" || ! mv "$tmp_core" "$CORE"; then
+			rm -f "$tmp_core"
+			rm -rf "$tmpdir"
+			log_line "核心初始化：核心安装失败"
+			fail "core_install_failed" "无法安装 localClash 核心二进制文件。"
+			return 1
+		fi
 	fi
 	service_result="$(service_start)" || {
 		rm -rf "$tmpdir"
@@ -4577,12 +5368,12 @@ bootstrap_core() {
 		return 1
 	fi
 	rm -rf "$tmpdir"
-	log_line "已安装 localClash 核心 ${asset_version}（${arch}）"
-	ok "\"changed\":true,\"summary\":\"localClash 核心已安装。\",\"core\":{\"installed\":true,\"path\":\"$CORE\",\"version\":\"$(json_escape "$asset_version")\",\"arch\":\"$arch\"}"
+	log_line "$summary ${asset_version}（${arch}）"
+	ok "\"changed\":$changed,\"summary\":\"$summary\",\"core\":{\"installed\":true,\"path\":\"$CORE\",\"version\":\"$(json_escape "$asset_version")\",\"arch\":\"$arch\"}"
 }
 
 install_base_assets() {
-	local output
+	local output assets_changed
 	output="/tmp/localclash-base-assets.$$.json"
 	if ! core_installed; then
 		fail "bootstrap_core_missing" "localClash 核心尚未安装，无法初始化基础文件。"
@@ -4590,13 +5381,25 @@ install_base_assets() {
 	fi
 	mkdir -p "$STATE_DIR"
 	log_line "基础文件初始化：交由 localClash 核心安装基础文件"
-	if ! call_core component update assets --json > "$output"; then
+	if ! LOCALCLASH_RELEASE_MANIFEST_FILE="${1:-}" call_core component update assets --json > "$output"; then
 		log_line "基础文件初始化：核心安装基础文件失败"
 		cat "$output"
 		rm -f "$output"
 		return 1
 	fi
-	log_line "基础文件初始化：已由 localClash 核心安装"
+	assets_changed="$(jsonfilter -i "$output" -e '@.changed' 2>/dev/null || true)"
+	if [ -x "$POOL_SCHEDULER_SERVICE" ] && [ "$(pool_schedule_config_value enabled 0)" = 1 ]; then
+		if ! pool_schedule_service_apply 1 >/dev/null 2>&1; then
+			rm -f "$output"
+			fail "pool_scheduler_restart_failed" "基础文件已更新，但线路池定时更新服务重启失败。"
+			return 1
+		fi
+	fi
+	if [ "$assets_changed" = false ]; then
+		log_line "基础文件初始化：已安装文件与 Release 一致"
+	else
+		log_line "基础文件初始化：已由 localClash 核心安装"
+	fi
 	rm -f "$output"
 	return 0
 }
@@ -4614,8 +5417,7 @@ bootstrap_logs() {
 		awk '
 			BEGIN { printf "{\"ok\":true,\"complete\":true,\"logs\":[" }
 			{
-				gsub(/\\/, "\\\\")
-				gsub(/"/, "\\\"")
+				gsub(/["\\]/, "\\\\&")
 				gsub(/\t/, "\\t")
 				gsub(/\r/, "\\r")
 				printf "%s\"%s\"", sep, $0
@@ -4630,8 +5432,25 @@ bootstrap_logs() {
 }
 
 bootstrap_task_status() {
+	local owner dir phase
 	reconcile_task_status
 	if [ -f "$TASK_STATUS" ]; then
+		if [ -d "$LOCK_DIR" ] && [ "$(task_name)" = one_click_update ] && task_status_running; then
+			owner="$(cat "$LOCK_DIR/pid" 2>/dev/null)"
+			case "$owner" in
+				''|*[!0-9]*) ;;
+				*)
+					dir="$(one_click_update_state_dir "$owner")"
+					phase="$(cat "$dir/update-phase" 2>/dev/null)"
+					case "$phase" in
+						pools|validating|applying)
+							sed '/^{"ok":true,"running":true,.*"task":"one_click_update",/s/}$/,"update_phase":"'"$phase"'"}/' "$TASK_STATUS"
+							return 0
+							;;
+					esac
+					;;
+			esac
+		fi
 		cat "$TASK_STATUS"
 	else
 		printf '{"ok":true,"running":false,"done":false,"result":null}\n'
@@ -4671,7 +5490,7 @@ start_bootstrap_default() {
 }
 
 bootstrap_default_run() {
-	local tmpdir mihomo_attempt payload selected_core selected_template subscription_input subscription_changed subscription_ready runtime_started runtime_result service_result
+	local tmpdir payload selected_core selected_template subscription_input subscription_changed subscription_ready runtime_started runtime_result service_result
 	payload='{"version":1}'
 	selected_core="meta"
 	selected_template="localclash-default"
@@ -4740,23 +5559,9 @@ bootstrap_default_run() {
 		log_line "默认初始化：未收到新的订阅输入"
 	fi
 
-	if mihomo_core_installed; then
-		log_line "默认初始化：Mihomo 核心已安装，跳过更新"
-	else
-		log_line "默认初始化：正在更新 Mihomo 核心"
-		mihomo_attempt=1
-		while ! run_with_heartbeat "默认初始化：正在更新 Mihomo 核心" "$tmpdir/mihomo.json" call_core component update mihomo --json; do
-			if [ "$mihomo_attempt" -ge 3 ]; then
-				log_line "默认初始化：Mihomo 核心更新失败，已尝试 $mihomo_attempt 次"
-				cat "$tmpdir/mihomo.json"
-				rm -rf "$tmpdir"
-				return 1
-			fi
-			mihomo_attempt=$((mihomo_attempt + 1))
-			log_line "默认初始化：Mihomo 核心更新失败，正在进行第 $mihomo_attempt 次重试"
-			sleep 2
-		done
-	fi
+	# Core's template operation acquires the requested flavor before saving its
+	# profile. Updating the current profile here would fetch the wrong flavor on
+	# first Smart initialization, since a fresh workspace initially selects Meta.
 
 	if dashboard_installed; then
 		log_line "默认初始化：Dashboard 面板文件已安装，跳过更新"
@@ -4784,7 +5589,7 @@ bootstrap_default_run() {
 }
 JSON
 
-	log_line "默认初始化：正在应用 router/$selected_core/$selected_template 默认配置"
+	log_line "默认初始化：正在准备 $selected_core 核心并应用 router/$selected_core/$selected_template 默认配置"
 	if ! call_core config apply-template --input "$tmpdir/template.json" --json > "$tmpdir/template-result.json"; then
 		log_line "默认初始化：默认配置应用失败"
 		cat "$tmpdir/template-result.json"
@@ -4899,9 +5704,16 @@ runtime_start_takeover_run() {
 	}
 
 	log_line "运行时接管：正在启动运行时"
-	if ! run_with_heartbeat "运行时接管：正在启动运行时" "$tmpdir/runtime.json" call_core runtime start --json; then
+	if run_with_heartbeat "运行时接管：正在启动运行时" "$tmpdir/runtime.json" call_core runtime start --json; then
+		rc=0
+	else
+		rc=$?
 		log_line "运行时接管：运行时启动失败"
-		takeover_log_event_safe "$source" "runtime_takeover_finished" "result" "failure" "stage" "runtime_start"
+		takeover_record_failure "$source" runtime_start "$rc" "$tmpdir/runtime.json"
+		error_fields="$(takeover_error_log_fields "$tmpdir/runtime.json")"
+		error_code="$(printf '%s\n' "$error_fields" | sed -n '1p')"
+		error_message="$(printf '%s\n' "$error_fields" | sed -n '2p')"
+		takeover_log_event_safe "$source" "runtime_takeover_finished" "result" "failure" "stage" "runtime_start" "exit_code" "$rc" "core_code" "$error_code" "message" "$error_message"
 		cat "$tmpdir/runtime.json"
 		rm -rf "$tmpdir"
 		return 1
@@ -4910,7 +5722,9 @@ runtime_start_takeover_run() {
 	if ! runtime_running; then
 		log_line "运行时接管：运行时启动命令已返回成功，但进程没有保持运行"
 		takeover_log_event_safe "$source" "runtime_takeover_finished" "result" "failure" "stage" "runtime_liveness"
-		fail "runtime_not_running_after_start" "运行时启动命令已返回，但进程没有保持运行。请查看运行日志；常见原因是端口被 OpenClash 或其他服务占用。"
+		fail "runtime_not_running_after_start" "运行时启动命令已返回，但进程没有保持运行。请查看报告中的 Mihomo 日志。" > "$tmpdir/liveness.json"
+		takeover_record_failure "$source" runtime_liveness 1 "$tmpdir/liveness.json"
+		cat "$tmpdir/liveness.json"
 		rm -rf "$tmpdir"
 		return 1
 	fi
@@ -4928,6 +5742,7 @@ runtime_start_takeover_run() {
 	rc=$?
 	if [ "$rc" -ne 0 ]; then
 		log_line "运行时接管：网络接管应用失败"
+		takeover_record_failure "$source" takeover_apply "$rc" "$tmpdir/takeover.json"
 		error_fields="$(takeover_error_log_fields "$tmpdir/takeover.json")"
 		error_code="$(printf '%s\n' "$error_fields" | sed -n '1p')"
 		error_message="$(printf '%s\n' "$error_fields" | sed -n '2p')"
@@ -4976,6 +5791,7 @@ takeover_apply() {
 		return 0
 	fi
 	error_fields="$(takeover_error_log_fields "$tmp")"
+	takeover_record_failure "$source" takeover_apply "$rc" "$tmp"
 	error_code="$(printf '%s\n' "$error_fields" | sed -n '1p')"
 	error_message="$(printf '%s\n' "$error_fields" | sed -n '2p')"
 	takeover_log_event_safe "$source" "apply_finished" "result" "failure" "exit_code" "$rc" "core_code" "$error_code" "message" "$error_message"
@@ -4999,6 +5815,7 @@ takeover_stop() {
 		return 0
 	fi
 	error_fields="$(takeover_error_log_fields "$tmp")"
+	takeover_record_failure "$source" takeover_stop "$rc" "$tmp"
 	error_code="$(printf '%s\n' "$error_fields" | sed -n '1p')"
 	error_message="$(printf '%s\n' "$error_fields" | sed -n '2p')"
 	takeover_log_event_safe "$source" "stop_finished" "result" "failure" "exit_code" "$rc" "core_code" "$error_code" "message" "$error_message"
@@ -5143,6 +5960,7 @@ takeover_restore_run() {
 	else
 		rc=$?
 		log_line "网络接管恢复：状态检查失败"
+		takeover_record_failure "$source" takeover_status "$rc" "$tmpdir/status.json"
 		error_fields="$(takeover_error_log_fields "$tmpdir/status.json")"
 		error_code="$(printf '%s\n' "$error_fields" | sed -n '1p')"
 		error_message="$(printf '%s\n' "$error_fields" | sed -n '2p')"
@@ -5163,6 +5981,7 @@ takeover_restore_run() {
 		rc=$?
 		if [ "$rc" -ne 0 ]; then
 			log_line "网络接管恢复：当前规则有效，但修复状态协调失败"
+			takeover_record_failure "$source" takeover_reconcile "$rc" "$tmpdir/reconcile.json"
 			cat "$tmpdir/reconcile.json" 2>/dev/null || true
 			rm -rf "$tmpdir"
 			return "$rc"
@@ -5189,6 +6008,7 @@ takeover_restore_run() {
 		else
 			rc=$?
 			log_line "网络接管恢复：重新应用接管失败"
+			takeover_record_failure "$source" takeover_apply "$rc" "$tmpdir/apply.json"
 			error_fields="$(takeover_error_log_fields "$tmpdir/apply.json")"
 			error_code="$(printf '%s\n' "$error_fields" | sed -n '1p')"
 			error_message="$(printf '%s\n' "$error_fields" | sed -n '2p')"
@@ -5290,6 +6110,7 @@ takeover_snapshot() {
 	: > "$errors" || return 1
 
 	printf '[policy-rules-v4]\n' >> "$output"
+	printf '$ ip rule show\n' >> "$output"
 	if command -v ip >/dev/null 2>&1; then
 		if ip rule show >> "$output" 2>&1; then
 			:
@@ -5304,6 +6125,7 @@ takeover_snapshot() {
 	fi
 
 	printf '[route-table-%s-v4]\n' "$TAKEOVER_ROUTE_TABLE" >> "$output"
+	printf '$ ip route show table %s\n' "$TAKEOVER_ROUTE_TABLE" >> "$output"
 	if command -v ip >/dev/null 2>&1; then
 		if ip route show table "$TAKEOVER_ROUTE_TABLE" >> "$output" 2>&1; then
 			:
@@ -5317,6 +6139,7 @@ takeover_snapshot() {
 	fi
 
 	printf '[policy-rules-v6]\n' >> "$output"
+	printf '$ ip -6 rule show\n' >> "$output"
 	if command -v ip >/dev/null 2>&1; then
 		if ip -6 rule show >> "$output" 2>&1; then
 			:
@@ -5330,6 +6153,7 @@ takeover_snapshot() {
 	fi
 
 	printf '[route-table-%s-v6]\n' "$TAKEOVER_ROUTE_TABLE" >> "$output"
+	printf '$ ip -6 route show table %s\n' "$TAKEOVER_ROUTE_TABLE" >> "$output"
 	if command -v ip >/dev/null 2>&1; then
 		if ip -6 route show table "$TAKEOVER_ROUTE_TABLE" >> "$output" 2>&1; then
 			:
@@ -5343,6 +6167,7 @@ takeover_snapshot() {
 	fi
 
 	printf '[tun-utun]\n' >> "$output"
+	printf '$ ip -details link show utun\n' >> "$output"
 	if command -v ip >/dev/null 2>&1; then
 		if ip -details link show utun >> "$output" 2>&1; then
 			:
@@ -5355,11 +6180,11 @@ takeover_snapshot() {
 		printf 'ip unavailable\n' >> "$output"
 	fi
 
-	printf '[fw4-localclash-rules]\n' >> "$output"
+	printf '[fw4-rules]\n$ nft -a list table inet fw4\n' >> "$output"
 	if command -v nft >/dev/null 2>&1; then
 		raw="${output}.nft"
 		if nft -a list table inet fw4 > "$raw" 2>&1; then
-			awk '/local[Cc]lash/ { print; found=1 } END { if (!found) print "no localClash rules observed" }' "$raw" >> "$output"
+			cat "$raw" >> "$output"
 		else
 			rc=$?
 			cat "$raw" >> "$output"
@@ -5372,11 +6197,12 @@ takeover_snapshot() {
 		printf 'nft_unavailable\n' >> "$errors"
 	fi
 
-	printf '[listeners-7874-7892-9090]\n' >> "$output"
+	printf '[listeners]\n' >> "$output"
 	if command -v ss >/dev/null 2>&1; then
 		raw="${output}.listeners"
 		if ss -lntup > "$raw" 2>&1; then
-			awk 'NR == 1 || /:(7874|7892|9090)([[:space:]]|$)/' "$raw" >> "$output"
+			printf '$ ss -lntup\n' >> "$output"
+			cat "$raw" >> "$output"
 		else
 			cat "$raw" >> "$output"
 			printf 'listener_snapshot_failed\n' >> "$errors"
@@ -5385,7 +6211,8 @@ takeover_snapshot() {
 	elif command -v netstat >/dev/null 2>&1; then
 		raw="${output}.listeners"
 		if netstat -lntup > "$raw" 2>&1; then
-			awk 'NR <= 2 || /:(7874|7892|9090)([[:space:]]|$)/' "$raw" >> "$output"
+			printf '$ netstat -lntup\n' >> "$output"
+			cat "$raw" >> "$output"
 		else
 			cat "$raw" >> "$output"
 			printf 'listener_snapshot_failed\n' >> "$errors"
@@ -5399,61 +6226,96 @@ takeover_snapshot() {
 	[ ! -s "$errors" ]
 }
 
+# Capture each source without filtering error text. Only the long-running
+# program/system logs use the existing 200-line window, with omitted counts.
+takeover_file_evidence() {
+	local input buffer limit command_rc available rc reason total omitted
+	input="$1"
+	buffer="$2"
+	limit="${3:-0}"
+	command_rc="${4:-0}"
+	available=false
+	rc=1
+	reason=file_missing
+	[ -n "$input" ] || reason=path_not_reported
+	total=0
+	omitted=0
+	if [ -f "$input" ]; then
+		if cp "$input" "$buffer" 2>"$buffer.error"; then
+			available=true
+			rc="$command_rc"
+			reason=""
+			[ "$rc" -eq 0 ] || reason=command_failed
+			total="$(awk 'END { print NR+0 }' "$buffer")"
+			if [ "$limit" -gt 0 ] && [ "$total" -gt "$limit" ]; then
+				omitted=$((total - limit))
+				if tail -n "$limit" "$buffer" > "$buffer.tail" 2>>"$buffer.error" && mv "$buffer.tail" "$buffer" 2>>"$buffer.error"; then
+					:
+				else
+					rc=$?
+					reason=file_read_failed
+					available=false
+				fi
+			fi
+		else
+			rc=$?
+			reason=file_read_failed
+		fi
+	fi
+	printf '{"path":"%s","available":%s,"exit_code":%s,"reason":"%s","total_lines":%s,"omitted_lines":%s,"lines":' \
+		"$(json_escape "$input")" "$available" "$rc" "$reason" "$total" "$omitted"
+	if [ "$available" = true ]; then file_lines_json "$buffer"; else printf '[]'; fi
+	printf ',"read_errors":'
+	file_lines_json "$buffer.error"
+	printf '}'
+}
+
 takeover_logs() {
-	local tmpdir status_rc boot_id uptime repair_ticket runtime_state boot_restore snapshot_rc system_events_available status_json_valid complete
+	local tmpdir status_rc boot_id uptime repair_ticket runtime_state boot_restore snapshot_rc system_rc status_json_valid complete runtime_rc component_rc runtime_dir runtime_log supervised_log collected_at
 	tmpdir="$(mktemp -d /tmp/localclash-takeover-logs.XXXXXX)" || {
 		fail "tmpdir_failed" "无法创建网络接管诊断临时目录。"
 		return 1
 	}
 
-	# Preserve kernel/firewall facts before Core bootstrap can create missing
-	# workspace defaults, so the report starts from the first observed state.
-	if takeover_snapshot "$tmpdir/snapshot.log" "$tmpdir/snapshot-errors.log"; then
-		snapshot_rc=0
-	else
-		snapshot_rc=1
-	fi
-	if redact_diagnostic_stream < "$tmpdir/snapshot.log" > "$tmpdir/snapshot-redacted.log"; then
-		mv -f "$tmpdir/snapshot-redacted.log" "$tmpdir/snapshot.log"
-	else
-		printf 'snapshot_redaction_failed\n' >> "$tmpdir/snapshot-errors.log"
-		snapshot_rc=1
-	fi
-	system_events_available=false
+	# Capture host facts first, before any Core bootstrap. Missing tables/devices
+	# are observations, and their stderr must remain in the report.
+	if takeover_snapshot "$tmpdir/snapshot.log" "$tmpdir/snapshot-errors.log"; then snapshot_rc=0; else snapshot_rc=1; fi
 	if command -v logread >/dev/null 2>&1; then
-		if logread > "$tmpdir/logread.raw" 2>/dev/null; then
-			if awk 'tolower($0) ~ /(localclash|firewall|fw4|netifd)/' "$tmpdir/logread.raw" > "$tmpdir/system-events.filtered" &&
-				tail -n 200 "$tmpdir/system-events.filtered" > "$tmpdir/system-events.tail" &&
-				redact_diagnostic_stream < "$tmpdir/system-events.tail" > "$tmpdir/system-events.log"; then
-				system_events_available=true
-			else
-				: > "$tmpdir/system-events.log" 2>/dev/null || true
-			fi
-		else
-			: > "$tmpdir/system-events.log" 2>/dev/null || true
-		fi
+		if logread > "$tmpdir/system.log" 2>&1; then system_rc=0; else system_rc=$?; fi
 	else
-		: > "$tmpdir/system-events.log" 2>/dev/null || true
+		system_rc=127
+		printf 'logread unavailable\n' > "$tmpdir/system.log"
 	fi
-
-	if call_takeover status --json > "$tmpdir/current-status.json"; then
-		status_rc=0
-	else
-		status_rc=$?
-	fi
+	if call_takeover status --json > "$tmpdir/current-status.json"; then status_rc=0; else status_rc=$?; fi
 	status_json_valid=false
-	if [ -s "$tmpdir/current-status.json" ] && jsonfilter -i "$tmpdir/current-status.json" -e '@.ok' >/dev/null 2>&1; then
-		status_json_valid=true
+	if [ -s "$tmpdir/current-status.json" ] && jsonfilter -i "$tmpdir/current-status.json" -e '@.ok' >/dev/null 2>&1; then status_json_valid=true; fi
+
+	if call_core runtime status --json > "$tmpdir/runtime-status.json"; then runtime_rc=0; else runtime_rc=$?; fi
+	if call_core component status --json > "$tmpdir/component-status.json"; then component_rc=0; else component_rc=$?; fi
+	runtime_dir="$(jsonfilter -i "$tmpdir/runtime-status.json" -e '@.status.runtime_dir' 2>/dev/null || true)"
+	runtime_log="$(jsonfilter -i "$tmpdir/runtime-status.json" -e '@.status.log_file' 2>/dev/null || true)"
+	# The status API owns runtime paths; do not scan arbitrary user files.
+	if [ -n "$runtime_dir" ]; then
+		supervised_log="$(jsonfilter -i "$runtime_dir/runtime-supervision.json" -e '@.log_path' 2>/dev/null || true)"
+		[ -z "$supervised_log" ] || runtime_log="$supervised_log"
 	fi
+	takeover_file_evidence "$LOG" "$tmpdir/helper.copy" > "$tmpdir/evidence-helper.json"
+	takeover_file_evidence "$TASK_STATUS" "$tmpdir/task-status.copy" > "$tmpdir/evidence-task-status.json"
+	takeover_file_evidence "$TASK_RESULT" "$tmpdir/task-result.copy" > "$tmpdir/evidence-task-result.json"
+	takeover_file_evidence "${TAKEOVER_LAST_FAILURE:-$STATE_DIR/logs/takeover-last-failure.json}" "$tmpdir/failure.copy" > "$tmpdir/evidence-failure.json"
+	takeover_file_evidence "$tmpdir/runtime-status.json" "$tmpdir/runtime.copy" 0 "$runtime_rc" > "$tmpdir/evidence-runtime.json"
+	takeover_file_evidence "$tmpdir/component-status.json" "$tmpdir/components.copy" 0 "$component_rc" > "$tmpdir/evidence-components.json"
+	takeover_file_evidence "$runtime_log" "$tmpdir/mihomo.copy" 200 > "$tmpdir/evidence-mihomo.json"
+	takeover_file_evidence "${runtime_dir:+$runtime_dir/runtime-supervision.json}" "$tmpdir/supervision.copy" > "$tmpdir/evidence-supervision.json"
+	takeover_file_evidence "${runtime_dir:+$runtime_dir/../logs/watchdog.jsonl}" "$tmpdir/watchdog.copy" 200 > "$tmpdir/evidence-watchdog.json"
+	takeover_file_evidence "$tmpdir/system.log" "$tmpdir/system.copy" 200 "$system_rc" > "$tmpdir/evidence-system.json"
+
 	complete=false
-	if [ "$snapshot_rc" -eq 0 ] && [ "$system_events_available" = true ] && [ "$status_rc" -eq 0 ] && [ "$status_json_valid" = true ]; then
-		complete=true
-	fi
+	if [ "$snapshot_rc" -eq 0 ] && [ "$system_rc" -eq 0 ] && [ "$status_rc" -eq 0 ] && [ "$status_json_valid" = true ] && [ "$runtime_rc" -eq 0 ] && [ "$component_rc" -eq 0 ]; then complete=true; fi
 	boot_id="$(cat "$BOOT_ID_FILE" 2>/dev/null || printf 'unknown')"
 	uptime="$(cut -d. -f1 "$PROC_UPTIME" 2>/dev/null || printf '0')"
-	case "$uptime" in
-		''|*[!0-9]*) uptime=0 ;;
-	esac
+	case "$uptime" in ''|*[!0-9]*) uptime=0 ;; esac
+	collected_at="$(date -Iseconds)"
 	repair_ticket=false
 	runtime_state=false
 	boot_restore=false
@@ -5461,27 +6323,37 @@ takeover_logs() {
 	takeover_runtime_state_enabled && runtime_state=true
 	boot_auto_restore_enabled && boot_restore=true
 
-	printf '{"ok":true,"complete":%s,"privacy_notice":"诊断可能包含接口名、主机名或网络地址；复制给支持人员前请先检查。","path":"%s","boot_id":"%s","uptime_seconds":%s,"repair_ticket":%s,"runtime_state":%s,"boot_auto_restore":%s,"snapshot_exit_code":%s,"snapshot_errors":' "$complete" "$(json_escape "$TAKEOVER_LOG")" "$(json_escape "$boot_id")" "$uptime" "$repair_ticket" "$runtime_state" "$boot_restore" "$snapshot_rc"
+	printf '{"ok":true,"schema_version":2,"collected_at":"%s","complete":%s,"privacy_notice":"公开报告遮蔽订阅链接与认证凭据，保留排障所需的地址、端口、接口和错误；提交前请检查。","path":"%s","boot_id":"%s","uptime_seconds":%s,"repair_ticket":%s,"runtime_state":%s,"boot_auto_restore":%s,"snapshot_exit_code":%s,"snapshot_errors":' \
+		"$(json_escape "$collected_at")" "$complete" "$(json_escape "$TAKEOVER_LOG")" "$(json_escape "$boot_id")" "$uptime" "$repair_ticket" "$runtime_state" "$boot_restore" "$snapshot_rc"
 	file_lines_json "$tmpdir/snapshot-errors.log"
+	printf ',"events_available":'
+	if [ -f "$TAKEOVER_LOG" ]; then printf true; else printf false; fi
 	printf ',"events":'
 	file_lines_json "$TAKEOVER_LOG"
 	printf ',"current_snapshot":'
 	file_lines_json "$tmpdir/snapshot.log"
-	printf ',"system_events_available":%s,"recent_system_events":' "$system_events_available"
-	file_lines_json "$tmpdir/system-events.log"
+	printf ',"system_events_available":'
+	if [ "$system_rc" -eq 0 ]; then printf true; else printf false; fi
+	printf ',"recent_system_events":'
+	file_lines_json "$tmpdir/system.copy"
 	printf ',"current_status_exit_code":%s,"current_status_json_valid":%s,"current_status":' "$status_rc" "$status_json_valid"
-	if [ "$status_json_valid" = true ]; then
-		cat "$tmpdir/current-status.json"
-	else
-		printf 'null'
-	fi
+	if [ "$status_json_valid" = true ]; then cat "$tmpdir/current-status.json"; else printf null; fi
 	printf ',"current_status_output":'
-	if [ "$status_json_valid" = true ]; then
-		printf '[]'
-	else
-		file_lines_json "$tmpdir/current-status.json"
-	fi
-	printf '}\n'
+	file_lines_json "$tmpdir/current-status.json"
+	printf ',"environment":{"kernel":"%s",%s,"openwrt_release":' "$(json_escape "$(uname -srm)")" "$(luci_package_json)"
+	file_lines_json /etc/openwrt_release
+	printf '},"evidence":{'
+	printf '"helper_log":'; cat "$tmpdir/evidence-helper.json"
+	printf ',"task_status":'; cat "$tmpdir/evidence-task-status.json"
+	printf ',"task_result":'; cat "$tmpdir/evidence-task-result.json"
+	printf ',"last_failure":'; cat "$tmpdir/evidence-failure.json"
+	printf ',"runtime_status":'; cat "$tmpdir/evidence-runtime.json"
+	printf ',"component_status":'; cat "$tmpdir/evidence-components.json"
+	printf ',"mihomo_log":'; cat "$tmpdir/evidence-mihomo.json"
+	printf ',"runtime_supervision":'; cat "$tmpdir/evidence-supervision.json"
+	printf ',"watchdog_events":'; cat "$tmpdir/evidence-watchdog.json"
+	printf ',"system_log":'; cat "$tmpdir/evidence-system.json"
+	printf '}}\n'
 	rm -rf "$tmpdir"
 }
 
@@ -5495,6 +6367,7 @@ case "$method" in
 		cat <<'JSON'
 {
 	  "status": {},
+	  "dashboard_config": {},
 	  "subscription_get": {},
 	  "subscription_set": { "uris": [] },
 	  "subscription_setup": { "uris": [] },
@@ -5503,6 +6376,11 @@ case "$method" in
 	  "subscription_schedule_get": {},
 	  "subscription_schedule_set": { "enabled": false, "update_hour": 0 },
 	  "subscription_schedule_run_now": {},
+	  "pool_capability_get": {},
+	  "pool_capability_set_async": { "enabled": false },
+	  "pool_schedule_get": {},
+	  "pool_schedule_set_async": { "enabled": false, "period": "", "enhanced_filter": false },
+	  "pool_schedule_set": { "enabled": false, "period": "", "enhanced_filter": false },
 	  "custom_sites_get": {},
 	  "custom_sites_transact": { "operation": "", "pattern": "", "route": "", "id": "" },
 	  "custom_sites_transact_async": { "operation": "", "pattern": "", "route": "", "id": "" },
@@ -5511,6 +6389,8 @@ case "$method" in
   "one_click_update": { "sync_default_policy": false },
   "one_click_update_preferences": {},
   "one_click_update_preferences_set": { "sync_default_policy": false },
+  "update_checks_start": {},
+  "update_checks_status": { "run_id": "" },
   "core_update_check": {},
   "luci_update_check": {},
   "luci_update_async": {},
@@ -5525,7 +6405,7 @@ case "$method" in
   "boot_restore_disable": {},
 	  "boot_restore_startup_run": {},
 	  "boot_restore_run": {},
-	  "takeover_status": {},
+	  "takeover_status": { "probe_dns": true },
 	  "takeover_logs": {},
 	  "takeover_apply": {},
   "takeover_restore": {},
@@ -5548,6 +6428,7 @@ case "$method" in
 JSON
 		;;
 	status) status ;;
+	dashboard_config) dashboard_config ;;
 	subscription_get) subscription_get ;;
 	subscription_set) subscription_set ;;
 	subscription_setup) with_lock subscription_setup ;;
@@ -5557,6 +6438,12 @@ JSON
 	subscription_schedule_get) subscription_schedule_get ;;
 	subscription_schedule_set) with_lock subscription_schedule_set ;;
 	subscription_schedule_run_now) start_subscription_schedule_run ;;
+	pool_capability_get) pool_capability_get ;;
+	pool_capability_set_async) start_pool_setting pool_capability ;;
+	pool_schedule_set_async) start_pool_setting pool_schedule ;;
+	pool_setting_run) pool_setting_run "${3:-}" "${4:-}" ;;
+	pool_schedule_get) pool_schedule_get ;;
+	pool_schedule_set) with_lock pool_schedule_set ;;
 	subscription_schedule_run_task) subscription_schedule_run_task "${3:-}" ;;
 	subscription_schedule_tick) subscription_schedule_tick ;;
 	custom_sites_get) custom_sites_get ;;
@@ -5571,6 +6458,8 @@ JSON
 	one_click_update_preferences_set) one_click_update_preferences_set ;;
 	one_click_update_run) with_lock one_click_update_run ;;
 	one_click_update_resume) one_click_update_resume ;;
+	update_checks_start) update_checks_start ;;
+	update_checks_status) update_checks_status ;;
 	core_update_check) with_update_check_lock core core_update_check ;;
 	luci_update_check) with_update_check_lock luci luci_update_check ;;
 	luci_update_async) start_luci_update ;;
@@ -5588,7 +6477,7 @@ JSON
 	boot_restore_disable) with_lock boot_restore_disable ;;
 	boot_restore_startup_run) with_lock boot_restore_startup_run ;;
 	boot_restore_run) with_lock boot_restore_run ;;
-	takeover_status) call_takeover status --json ;;
+	takeover_status) takeover_status ;;
 	takeover_logs) takeover_logs ;;
 	takeover_apply) with_lock takeover_apply ;;
 	takeover_restore) with_lock takeover_restore_run ;;

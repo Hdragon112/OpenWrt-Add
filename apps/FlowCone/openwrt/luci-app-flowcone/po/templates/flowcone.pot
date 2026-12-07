@@ -4,7 +4,7 @@ msgstr "Content-Type: text/plain; charset=UTF-8\n"
 msgid "FlowCone"
 msgstr ""
 
-msgid "RFC 4787 Full-Cone NAT based on eBPF and TCX."
+msgid "UDP Full-Cone NAT based on eBPF and TCX (RFC 4787 EIM/EIF; hairpin unsupported; out-of-order fragments not guaranteed)."
 msgstr ""
 
 msgid "Status"
@@ -46,7 +46,7 @@ msgstr ""
 msgid "IPv6 Full-Cone"
 msgstr ""
 
-msgid "NAT66 for ULA prefixes, direct wire-speed for GUA."
+msgid "Translate ULA addresses; also translate GUA when WAN masquerading is enabled."
 msgstr ""
 
 msgid "WAN Interface"
@@ -58,13 +58,22 @@ msgstr ""
 msgid "Advanced Settings"
 msgstr ""
 
-msgid "Show advanced port range, timeout, and firewall integration options."
+msgid "Show advanced port range, timeout, and firewall integration options. Advanced options will only be used as long as this box is checked."
 msgstr ""
 
 msgid "Min Port"
 msgstr ""
 
 msgid "Max Port"
+msgstr ""
+
+msgid "Port must be between 1 and 65535."
+msgstr ""
+
+msgid "Min Port cannot be greater than Max Port."
+msgstr ""
+
+msgid "Max Port cannot be less than Min Port."
 msgstr ""
 
 msgid "Timeout (seconds)"
@@ -85,6 +94,27 @@ msgstr ""
 msgid "Optional fwmark for custom policy routing."
 msgstr ""
 
+msgid "Invalid fwmark syntax (expected VAL or VAL/MASK)."
+msgstr ""
+
+msgid "Invalid fwmark value."
+msgstr ""
+
+msgid "Invalid fwmark mask."
+msgstr ""
+
+msgid "Fwmark value has bits set outside the mask."
+msgstr ""
+
+msgid "Inbound DNAT Mark"
+msgstr ""
+
+msgid "Non-zero fwmark applied to inbound translated UDP packets."
+msgstr ""
+
+msgid "Inbound DNAT mark must be a non-zero 32-bit integer (e.g. 0x00800000)."
+msgstr ""
+
 msgid "Timeout must be between 120 and 604800 seconds (RFC 4787 REQ-5)."
 msgstr ""
 
@@ -99,5 +129,3 @@ msgstr ""
 
 msgid "The nat6 package is not installed."
 msgstr ""
-
-

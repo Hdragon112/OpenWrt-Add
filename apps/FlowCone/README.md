@@ -1,43 +1,33 @@
 # FlowCone
 
-基于 eBPF (TCX) 的 Linux 双栈 RFC 4787 Full-Cone NAT 实现，支持通用 Linux 与 OpenWrt。
+基于 eBPF TCX 的 Linux / OpenWrt 双栈 UDP Full-Cone NAT。
 
 ---
 
 ## 概述
 
-FlowCone 运行在网络接口的 TCX（Ingress / Egress）钩子上，实现符合 RFC 4787 规范的完全圆锥型 (Full-Cone) NAT。核心数据面基于 `aya-ebpf`，控制面基于 `aya`。
+FlowCone 在 WAN 接口的 TCX 入站和出站链执行 UDP 地址转换，提供 RFC 4787 定义的端点无关映射与过滤（EIM/EIF）。数据面使用 `aya-ebpf`，守护进程使用 `aya`。
 
-既可在通用 Linux 发行版（Debian、Ubuntu、Arch Linux、Alpine 等）上作为独立后台守护进程运行，也提供了 OpenWrt 原生包、procd 脚本与 LuCI Web 管理界面。
+既可在通用 Linux 发行版（Debian、Ubuntu、Arch Linux、Alpine 等）作为独立后台守护进程运行，也提供了 OpenWrt 原生包、procd 托管服务与 LuCI Web 管理界面。
 
 ---
 
-## 功能特性
+## 核心特性
 
-- **RFC 4787 规范 (UDP)**：
-  - **EIM (Endpoint-Independent Mapping)**：同一内网地址与端口在有效期内映射到固定的公网端口。
-  - **EIF (Endpoint-Independent Filtering)**：外部主机向已建立映射的公网端口发送报文均可穿透转发至内网主机。
-  - **端口保持与奇偶性保持**：空闲端口队列 + 奇偶性队列，优先复用原始内网端口；端口唯一性由 BPF_NOEXIST 映射插入原子保证，无位图扫描、无用户态 GC。
-- **L2 自适应**：Ethernet、802.1Q/802.1ad VLAN、PPPoE session、PPP（含 1 字节协议压缩）和 RAWIP/TUN/WireGuard 均可解析。
-- **防火墙失效安全**：fw4 规则引用带 timeout 的 liveness set；守护进程崩溃/被 SIGKILL/禁用/卸载后 set 元素自动过期，fw4 masquerade/fullcone 接管，不会留下“eBPF 已停但 nft 仍豁免”的私网泄漏。
-- **TCX 挂载**：
-  - 以 `LinkOrder::last()` 挂载于 TCX Ingress 和 Egress 链尾，不影响前序 BPF 过滤器及策略路由匹配。
-  - 支持 `--bypass-mark` 配合 fwmark 规则放行特定流量。
-- **内核 Software Flowtable 兼容**：
-  - TC Ingress 执行 DNAT，TC Egress 执行 SNAT，进出 Netfilter 协议栈的报文呈现对称五元组，可被内核软件流表正常加速。
-  - *注意*：硬件流表卸载 (Hardware Flow Offload / PPE / DSA) 会绕过 CPU TC 钩子，使用 FlowCone 时需保持硬件卸载关闭。
-- **IPv4 / IPv6 双栈支持**：
-  - 默认启用 IPv4 Full-Cone NAT。
-  - IPv6 支持自适应模式：未开启 IPv6 masquerade 时仅对 ULA (`fc00::/7`) 进行 NAT66，原生 GUA 流量直通；检测到全局 masquerade 时自动启用全局 NAT66。
-- **防火墙规则管理**：
-  - OpenWrt 环境自动注入 `table inet fw4` 并在 `/usr/share/nftables.d/chain-pre/` 注册规则文件，兼顾 `fw4 reload` 防火墙重载。
-  - 通用 Linux 环境自动探测并注入系统现有的 `postrouting` (nat) 和 `forward` (filter) 链。
-  - 退出时根据 rule handle 自动清理注入的防火墙规则。
-- **私网 IP 泄漏防护**：
-  - DHCP 客户端/中继、链路本地和广播/组播 UDP 不进入 FlowCone SNAT，交给系统防火墙处理。
-- **OpenWrt 支持**：
-  - 提供 procd 托管服务、UCI 配置文件（`/etc/config/flowcone`）和 LuCI Web 管理界面（`luci-app-flowcone`）。
-  - 支持外挂 BTF（如 `vmlinux-btf` 提供的 `/usr/lib/debug/boot/vmlinux`），可在未开启 `CONFIG_DEBUG_INFO_BTF=y` 的内核上运行。
+- **UDP Full-Cone NAT**：
+  - **EIM (Endpoint-Independent Mapping)**：内网特定端点（IP:Port）在有效期内保持固定映射到相同的公网端口。
+  - **EIF (Endpoint-Independent Filtering)**：任意外部主机向该映射端口发送 UDP 报文均可直接穿透转发至内网主机。
+  - **端口保持**：优先使用内网源端口；该端口不可用时优先选择相同奇偶性的空闲端口。
+  - **ICMP / ICMPv6 差错翻译**：翻译引用 UDP 报文的 ICMP 差错，支持 UDP traceroute 和路径 MTU 发现。
+- **双栈支持**：
+  - IPv4 Full-Cone NAT（默认启用）。
+  - IPv6（默认关闭）：默认仅对 ULA（`fc00::/7`）执行 NAT66，原生 GUA 直通。确认系统已有覆盖当前 WAN 全部 UDP 源的 IPv6 masquerade 规则后，自动对 GUA 执行 NAT66；无法确认时维持 ULA 模式。
+- **防火墙与路由协议栈兼容**：
+  - **Software Flowtable**：TC Ingress 执行 DNAT、TC Egress 执行 SNAT，出入 Netfilter 协议栈呈现对称五元组，支持内核软件流表加速。
+  - **动态防火墙联动**：OpenWrt 环境自动注入 `table inet fw4` 并在 `/usr/share/nftables.d/chain-pre/` 与 `/etc/nftables.d/flowcone.nft` 持久化；通用 Linux 自动探测注入 `nat` 与 `filter` 链。
+  - **失效回退**：守护进程定期续期防火墙规则；退出或异常终止后恢复系统 Masquerade。
+- **L2 自适应**：支持裸 Ethernet、802.1Q/802.1ad VLAN、PPPoE 及 RAWIP/TUN/WireGuard 接口。
+- **与其他 BPF 程序共存**：挂载于 TCX 链尾并定期检查挂载状态，保留已有报文标记；可用 `--bypass-mark` 排除指定标记的流量。
 
 ---
 
@@ -46,7 +36,7 @@ FlowCone 运行在网络接口的 TCX（Ingress / Egress）钩子上，实现符
 ```text
 入站 (WAN Ingress):
   外部报文 (dst: WAN_IP:Port)
-    └─► TCX Ingress (EIF 查表 DNAT -> LAN_IP:Port, 标记 mark 0x40000000)
+    └─► TCX Ingress (EIF 查表 DNAT -> LAN_IP:Port, 标记 mark 0x00800000)
           └─► Netfilter / Software Flowtable / 路由
                 └─► 发往 LAN 主机
 
@@ -59,69 +49,79 @@ FlowCone 运行在网络接口的 TCX（Ingress / Egress）钩子上，实现符
 
 ---
 
-## 目录结构
-
-```text
-FlowCone/
-├── Cargo.toml                  # Cargo Workspace 配置
-├── crates/
-│   ├── flowcone-common/        # 共享数据结构与 RFC 4787 算法 (#![no_std])
-│   ├── flowcone-daemon/        # 用户态控制面守护进程 (BTF 加载, Netlink, GC, nftables)
-│   └── flowcone-ebpf/          # 内核态 eBPF 数据面 (#![no_std], aya-ebpf)
-└── openwrt/
-    ├── flowcone/               # OpenWrt 主程序包与 procd 启动脚本
-    └── luci-app-flowcone/      # OpenWrt LuCI Web 管理界面
-```
-
----
-
 ## 系统要求
 
-- **操作系统**：Linux Kernel >= 6.6（推荐 6.12+，具备完整 TCX 支持）。
+- **体系结构**：64 位 Linux，支持 `x86_64`、`aarch64` 和 `riscv64`。
+- **内核版本**：Linux 6.6 或更新版本，推荐 6.12+。优先使用 TCX；TCX 不可用时回退到 clsact。
 - **内核配置**：
   - `CONFIG_BPF=y`
   - `CONFIG_BPF_SYSCALL=y`
   - `CONFIG_NET_CLS_ACT=y`
-  - 内核内置 BTF (`CONFIG_DEBUG_INFO_BTF=y`) 或存在外挂 BTF 文件（如 `/usr/lib/debug/boot/vmlinux`）。
-- **防火墙工具**：`nftables`。
+  - （仅加载 CO-RE 程序时需要）内核 BTF (`CONFIG_DEBUG_INFO_BTF=y`) 或通过 `--btf` 指定外挂 BTF；当前版本数据面无需内核 BTF。
+- **系统工具**：`nftables`。
 
 ---
 
-## 编译
+## 编译与安装
 
-### 1. 本地独立编译
-
-编译 eBPF 模块需使用 Rust Nightly 工具链及 `bpfel-unknown-none` 目标：
+### 1. 宿主机环境准备 (Ubuntu / Debian)
 
 ```bash
-# 1. 安装 eBPF 目标架构组件
-rustup target add bpfel-unknown-none --toolchain nightly
+# 安装基础编译工具与 musl
+sudo apt-get update
+sudo apt-get install -y build-essential musl-tools
+
+# 安装 Rust 与目标工具链
+curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh
+rustup target add x86_64-unknown-linux-musl
+rustup target add aarch64-unknown-linux-musl
+
+# （可选）若需重新编译 eBPF 数据面：
+sudo apt-get install -y llvm
+rustup toolchain install nightly
 rustup component add rust-src --toolchain nightly
-
-# 2. 编译 eBPF 数据面二进制
-cargo +nightly build --release \
-  --target=bpfel-unknown-none \
-  -Z build-std=core \
-  --manifest-path crates/flowcone-ebpf/Cargo.toml
-
-# 3. 编译用户态守护进程 (自动嵌入上一步生成的 eBPF 字节码)
-cargo build --release -p flowcone-daemon
-
-# 产物位于 target/release/flowcone
+cargo install bpf-linker
 ```
 
-### 2. OpenWrt 源码树编译
+> [!NOTE]
+> 仓库包含预编译 eBPF 程序。未修改数据面时，只需用稳定版 Rust 编译守护进程。
 
-将 `openwrt/flowcone` 和 `openwrt/luci-app-flowcone` 放入 OpenWrt 源码树的 `package/` 目录：
+### 2. 独立编译守护进程与 eBPF 数据面
 
 ```bash
-./scripts/feeds update -a && ./scripts/feeds install -a
+# 修改数据面后，先更新嵌入的 eBPF 程序
+cargo xtask build-ebpf --release
+
+# 编译 x86_64 静态二进制
+cargo build --release --locked -p flowcone-daemon --target x86_64-unknown-linux-musl
+
+# 使用 aarch64 musl 交叉工具链
+CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_LINKER=aarch64-linux-musl-gcc \
+cargo build --release --locked -p flowcone-daemon --target aarch64-unknown-linux-musl
+```
+
+编译产物位于 `target/<target-triple>/release/flowcone`。
+
+### 3. OpenWrt 源码树打包
+
+将源码目录复制到 OpenWrt 包目录（`luci-app-flowcone` 依赖 `flowcone` 与 `nat6`）：
+
+```bash
+cp -r openwrt/flowcone package/flowcone
+cp -r openwrt/nat6 package/nat6
+cp -r openwrt/luci-app-flowcone package/luci-app-flowcone
+
 make menuconfig
-# Network -> Routing and Redirection -> 选择 flowcone
-# LuCI -> Applications -> 选择 luci-app-flowcone
+# Network -> Routing and Redirection -> <M> flowcone
+# Network -> <M> nat6
+# LuCI -> Applications -> <M> luci-app-flowcone
+
 make package/flowcone/compile V=s
+make package/nat6/compile V=s
 make package/luci-app-flowcone/compile V=s
 ```
+
+*注：OpenWrt 24.x 产物为 `.ipk`（通过 `opkg install` 安装），OpenWrt 25.x 产物为 `.apk`（通过 `apk add --allow-untrusted` 安装）。*
 
 ---
 
@@ -130,24 +130,27 @@ make package/luci-app-flowcone/compile V=s
 ### 命令行参数
 
 ```text
-FlowCone — Dual-Stack RFC 4787 Full-Cone NAT for Linux
+FlowCone — Dual-Stack UDP Full-Cone NAT for Linux
 Usage: flowcone [OPTIONS]
 
 Options:
   -i, --iface <IFACE>        WAN interface (default: wan)
-  -b, --btf <PATH>           Path to vmlinux BTF (optional, auto-detected)
+  -b, --btf <PATH>           Path to vmlinux BTF (optional, if CO-RE is used)
       --enable-v4 <1|0>      Enable IPv4 Full-Cone NAT (default: 1)
       --enable-v6 <1|0>      Enable IPv6 Full-Cone NAT (auto-adaptive, default: 0)
       --min-port <PORT>      Port pool start (default: 1024)
       --max-port <PORT>      Port pool end (default: 65535)
-      --timeout <SEC>        Binding timeout in seconds (default: 120, minimum 120)
-      --interval <SEC>       GC sweep interval in seconds (default: 5)
+      --timeout <SEC>        Binding timeout in seconds (120..604800, default: 120)
+      --interval <SEC>       Expiry scheduler tick in seconds (default: 5)
       --bypass-mark <VAL[/MASK]> Mark filter to bypass FlowCone (e.g. 0x1/0x1)
-      --mark <VAL>           Inbound DNAT mark bit (default: 0x40000000)
+      --mark <VAL>           Inbound DNAT mark (default: 0x00800000)
       --manage-nft <1|0>     Manage firewall nftables rules automatically (default: 1)
   -v, --verbose              Verbose output
+  -V, --version              Show version
   -h, --help                 Show help
 ```
+
+`--iface` 按 Linux 接口名约束校验，长度最多 15 字节，支持 `wan+1`、UTF-8 名称和字面 `*`。受 nftables 文本格式限制，当前拒绝含双引号的名称，以及同时包含反斜线且以 `*` 结尾的名称；其余反斜线按字面匹配。
 
 ### OpenWrt 服务配置
 
@@ -158,41 +161,37 @@ config flowcone 'config'
 	option enable_v4 '1'
 	option enable_v6 '0'
 	option interface 'wan'
-	option min_port '1024'
-	option max_port '65535'
-	option timeout '120'
-	option interval '5'
-	option manage_nft '1'
+	option advanced '0'
+	# 当 option advanced '1' 时，以下高级选项生效：
+	# option min_port '1024'
+	# option max_port '65535'
+	# option timeout '120'
+	# option interval '5'
+	# option manage_nft '1'
 	# option bypass_mark '0x1'
+	# option mark '0x00800000'
 ```
 
-服务管理：
+服务管理命令：
 
 ```bash
 /etc/init.d/flowcone start      # 启动服务
 /etc/init.d/flowcone stop       # 停止服务并清理规则
 /etc/init.d/flowcone restart    # 重启服务
-/etc/init.d/flowcone enable     # 开启开机自启
+/etc/init.d/flowcone enable     # 设置开机自启
 ```
 
-### Web 界面 (LuCI)
-
-安装 `luci-app-flowcone` 后，登录 OpenWrt Web 界面进入 **网络 -> FlowCone**，即可查看运行状态并修改参数。
+安装 `luci-app-flowcone` 后，可在 OpenWrt Web 界面通过 **网络 -> FlowCone** 进行可视化配置与监控。
 
 ---
 
-## 实现边界与兼容性
+## 注意事项与已知限制
 
-- UDP 数据面：FlowCone 负责 UDP EIM/EIF 和端口保持；TCP/ICMP 仍由系统 NAT/fw4 处理。standalone 表会为 TCP/ICMP 提供 masquerade 回退。
-- IPv4 分片：出站/入站分片通过独立 fragment target 做首片建映射、后续片查缓存；IPv4 大 UDP 已实测双向通过。
-- IPv6 分片：自建 veth 双向 3000B 已通过；主路由仍运行稳定 pre-frag6，尚未部署分片版本。
-- Hairpin：当前没有 LAN 侧 TC 入口，未实现 RFC 4787 REQ-9 的 hairpin。
-- IPv6 ULA NAT66：受控 veth、PPP 拓扑和主路由 PPPoE 均已验证 SNAT 到 WAN GUA + EIF 非请求回包（64B）；PPP TC 数据为裸 IP，l2_len=0，v6 inbound binding 使用显式写入。IPv6 分片已实现。
-- ICMP 错误：IPv4 Destination Unreachable/Time Exceeded/Parameter Problem 会翻译外层目的地址和嵌入 UDP 源，并重算外层 ICMP/内层 IP/UDP 校验和；IPv4 支持非空 UDP 载荷触发的可变长度错误。ICMPv6 错误翻译已在自建 veth lab 通过。
-- 软件 flow offload：forward accept 规则带 ct state new，并放在 fw4 flow add @ft 之后；已建立流继续走 flowtable，不阻断软件 offload。硬件 flow offload 仍会绕过 TC，必须关闭。
-- honk / daed 等 TC eBPF 透明代理：FlowCone 保持 TCX LinkOrder::last，只 OR 自己的 mark 位，不清除其他程序的 mark；DNAT mark 位可通过 --mark 配置以避免冲突。代理流量可用 --bypass-mark 让出，nft 豁免规则也会排除该 mark。OpenWrt init 的 START 从 95 调到 99，确保 honk(96)/dae(96)/daed(99) 先挂载、FlowCone 后挂载。运行期每 30 秒用进程内 query_tcx 检查一次；只有发现 FlowCone 不再是 TCX 尾部时才切换。切换使用两个 56 字节级的 tail-call dispatcher（A/B），它们指向同一份 FlowCone 主程序：先把未激活的 dispatcher 挂到链尾，再摘旧 dispatcher；主程序幂等，因此切换期间无 WAN 空窗、无双 NAT。检查不 fork tc/bpftool；正常场景不产生链路抖动。若之后单独重启代理，最多 30 秒后 FlowCone 会重新挂到最后；无法阻止其他程序在任意时刻再抢 last。
-- fw4 规则生命周期：规则引用 /etc/nftables.d/flowcone.nft 中的 timeout set；chain-pre 只保存规则，不保存活跃状态。fw4 reload 后由 SIGHUP/周期刷新重新填充 set，最坏 15 秒内回退到系统 masquerade。
-- generic 非 fw4 路径：仍使用内联前缀规则，liveness 保障只覆盖 fw4 与 standalone 表；通用 Linux 建议使用 fw4/nftables。
+- **协议覆盖范围**：FlowCone 专注于 UDP 报文的 EIM/EIF 状态转换与端口保持（含 RFC 5508 ICMP/ICMPv6 差错报文关联翻译）。常规 TCP 与普通 ICMP 请求报文仍由系统原生 Netfilter/fw4 状态机与 Masquerade 处理。
+- **硬件流表卸载 (Hardware Flow Offload)**：硬件加速（PPE / DSA）会直接绕过 CPU 网络层及 TC 钩子，导致 FlowCone 无法截获并翻译报文。使用 FlowCone 时**必须关闭硬件流表卸载**；软件流表（Software Flow Offload）可正常兼容。
+- **Hairpin NAT**：当前未在 LAN 侧网络接口配置 TC 入口，未实现 RFC 4787 REQ-9 要求的局域网回流（Hairpin）。从局域网内直接访问本路由器 WAN 口公网 IP 及映射端口不会经过 FlowCone 转换。
+- **IP 分片**：每个方向、每个协议族最多缓存 4096 个分片映射。缓存满时，新分片映射可能建立失败。没有有效缓存时，先于首片到达的后续分片无法转换，不满足 RFC 4787 REQ-14 的乱序分片要求。
+- **映射容量**：默认端口池为 1024–65535，每个协议族最多提供 64,512 个候选 UDP 端口，实际可用数量还需扣除本地保留端口。普通 GC 不暂停其他新映射的创建；回收中的端口暂不可用，端口池或分片缓存耗尽时会丢弃无法建立映射的报文。
 
 ---
 

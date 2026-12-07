@@ -17,6 +17,7 @@ set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 DROP_CONF="${DROP_CONF:-$SCRIPT_DIR/../assets/drop-packages.conf}"
+PREBUILT_CONF="${PREBUILT_CONF:-$SCRIPT_DIR/../assets/prebuilt-packages.conf}"
 
 FEED="${1:?usage: apply_prebuilt.sh <feed_dir> [prebuilt_mount_path] [prebuilt_host_dir]}"
 PREBUILT="${2:-/prebuilt}"
@@ -34,17 +35,18 @@ if [ -n "$PREBUILT_HOST" ]; then
   PREBUILT_HOST="$(cd "$PREBUILT_HOST" && pwd)"
 fi
 
-# 相对 staging_feed 的包目录 | 类型(go|rust) | 预编译目录名 | 二进制名
-PACKAGES=(
-  "imm_pkg/frp|go||"
-  "luci-app-mosdns/mosdns|go||"
-  "OpenWrt-mihomo/mihomo-meta|go||"
-  "OpenWrt-mihomo/mihomo-alpha|go||"
-  "imm_pkg/sing-box|go||"
-  "luci-app-dae/dae|go||"
-  "openwrt-einat-ebpf|rust|einat-ebpf|einat"
-  "FlowCone/openwrt/flowcone|rust|flowcone|flowcone"
-)
+# 从 prebuilt-packages.conf 读取预编译包清单
+PACKAGES=()
+if [ -f "$PREBUILT_CONF" ]; then
+  while IFS= read -r line || [ -n "$line" ]; do
+    [[ "$line" =~ ^[[:space:]]*# ]] && continue
+    [[ "$line" =~ ^[[:space:]]*$ ]] && continue
+    cleaned="$(echo "$line" | awk -F'|' '{printf "%s|%s|%s|%s", $1, $2, $3, $4}' | tr -d ' ')"
+    PACKAGES+=("$cleaned")
+  done < "$PREBUILT_CONF"
+else
+  die "prebuilt config missing: $PREBUILT_CONF"
+fi
 
 # 按 drop-packages.conf 移除互斥变体
 drop_packages() {
@@ -102,8 +104,12 @@ for entry in "${PACKAGES[@]}"; do
     [ -d "$pdir" ] || die "缺少预编译产物: $pdir（prebuild 与 apply 的包清单不同步）"
     if [ "$kind" = rust ]; then
       [ -f "$pdir/$binname" ] || die "缺少预编译二进制: $pdir/$binname"
-    else
+    elif grep -q 'golang-package.mk' "$mk"; then
       compgen -G "$pdir/*" >/dev/null || die "预编译目录为空: $pdir"
+    else
+      for b in ${binname//,/ }; do
+        [ -f "$pdir/$b" ] || die "缺少预编译二进制: $pdir/$b"
+      done
     fi
   fi
 
@@ -121,7 +127,24 @@ else:
     src = re.sub(r'^(PKG_BUILD_DEPENDS:?=[^\n]*?)\brust/host\b[ \t]*', r'\1', src, flags=re.M)
     src = re.sub(r'(\$\(eval\s+\$\(call\s+RustBinPackage[^\)]*\)\))', r'# \1 (disabled for prebuilt)', src)
 
-if kind == 'go':
+if kind == 'go' and 'golang-package.mk' not in src:
+    # 不走 golang-package.mk 的 Go 包（如 dae）：二进制由包自己的
+    # Package/*/install 从 $(PKG_INSTALL_DIR)/bin 取，不经过 GoPackage。
+    pdir_name = pname if pname else '$(PKG_NAME)'
+    installs = "\n".join(
+        f"\t$(INSTALL_BIN) {prebuilt}/{pdir_name}/bin/{b} $(PKG_INSTALL_DIR)/bin/{b}"
+        for b in binname.split(','))
+    block = f"""
+# --- {marker} ---
+PKG_BUILD_DEPENDS:=
+define Build/Compile
+	$(INSTALL_DIR) $(PKG_INSTALL_DIR)/bin
+{installs}
+endef
+Build/InstallDev:=
+# --- end {marker} ---
+"""
+elif kind == 'go':
     pdir_name = pname if pname else '$(PKG_NAME)'
     block = f"""
 # --- {marker} ---

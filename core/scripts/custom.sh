@@ -31,6 +31,7 @@ sync_openappfilter() {
         rm -rf "$tmp_dir"
         return 0
     fi
+    record_failure "$REPO_ROOT/$target"
     rm -rf "$tmp_dir"
     return 1
 }
@@ -68,6 +69,7 @@ sync_helloworld() {
         rm -rf "$tmp_dir"
         return 0
     fi
+    record_failure "$REPO_ROOT/$target"
     rm -rf "$tmp_dir"
     return 1
 }
@@ -87,6 +89,7 @@ sync_openwrt_pkgs() {
         rm -rf "$tmp_dir"
         return 0
     fi
+    record_failure "$REPO_ROOT/$target"
     rm -rf "$tmp_dir"
     return 1
 }
@@ -106,40 +109,11 @@ sync_openclash() {
         rm -rf "$tmp_dir"
         return 0
     fi
+    record_failure "$REPO_ROOT/$target"
     rm -rf "$tmp_dir"
     return 1
 }
 
-# ------------------------------------------------------------------------------
-# autocore-arm
-# ------------------------------------------------------------------------------
-sync_autocore_arm() {
-    local target="apps/autocore-arm"
-    log_info "正在同步: $target..."
-    local tmp_dir
-    tmp_dir="$(mktemp -d)"
-
-    if clone_repo "https://github.com/sbwml/autocore-arm" "$tmp_dir/autocore-arm"; then
-        local makefile="$tmp_dir/autocore-arm/Makefile"
-        sed -i '/init/d' "$makefile" 2>/dev/null || true
-        sed -i '/autocore.json/a\\	$(INSTALL_BIN) ./files/x86/autocore $(1)/etc/init.d/' "$makefile" 2>/dev/null || true
-        sed -i '/autocore.json/a\\	$(INSTALL_DIR) $(1)/etc/init.d' "$makefile" 2>/dev/null || true
-
-        mkdir -p "$tmp_dir/autocore-arm/files/x86"
-        if [ -f "$ASSET_DIR/autocore" ]; then
-            cp -f "$ASSET_DIR/autocore" "$tmp_dir/autocore-arm/files/x86/autocore"
-        fi
-
-        sed -i 's/png/svg/g' "$tmp_dir/autocore-arm/files/generic/29_ports.js" 2>/dev/null || true
-        sed -i "s|/sys/module/shortcut_fe/refcnt|/etc/init.d/shortcut-fe|" "$tmp_dir/autocore-arm/files/generic/luci" 2>/dev/null || true
-
-        deploy_dir "$tmp_dir/autocore-arm" "$REPO_ROOT/$target"
-        rm -rf "$tmp_dir"
-        return 0
-    fi
-    rm -rf "$tmp_dir"
-    return 1
-}
 
 # ------------------------------------------------------------------------------
 # MentoHUST-OpenWrt-ipk (打补丁修复 GCC 14 类型错误)
@@ -161,6 +135,7 @@ sync_mentohust_openwrt_ipk() {
         rm -rf "$tmp_dir"
         return 0
     fi
+    record_failure "$REPO_ROOT/$target"
     rm -rf "$tmp_dir"
     return 1
 }
@@ -185,6 +160,7 @@ sync_einat_ebpf() {
         rm -rf "$tmp_dir"
         return 0
     fi
+    record_failure "$REPO_ROOT/$target"
     rm -rf "$tmp_dir"
     return 1
 }
@@ -206,6 +182,7 @@ sync_luci_einat() {
         rm -rf "$tmp_dir"
         return 0
     fi
+    record_failure "$REPO_ROOT/$target"
     rm -rf "$tmp_dir"
     return 1
 }
@@ -225,6 +202,7 @@ sync_openwrt_bandix() {
         rm -rf "$tmp_dir"
         return 0
     fi
+    record_failure "$REPO_ROOT/$target"
     rm -rf "$tmp_dir"
     return 1
 }
@@ -248,6 +226,7 @@ sync_argon_theme() {
         rm -rf "$tmp_dir"
         return 0
     fi
+    record_failure "$REPO_ROOT/$target"
     rm -rf "$tmp_dir"
     return 1
 }
@@ -270,6 +249,7 @@ sync_unblockmusic() {
         rm -rf "$tmp_dir"
         return 0
     fi
+    record_failure "$REPO_ROOT/$target"
     rm -rf "$tmp_dir"
     return 1
 }
@@ -292,6 +272,7 @@ sync_taskplan() {
         rm -rf "$tmp_dir"
         return 0
     fi
+    record_failure "$REPO_ROOT/$target"
     rm -rf "$tmp_dir"
     return 1
 }
@@ -303,6 +284,7 @@ sync_uugamebooster() {
     log_info "正在同步: uugamebooster 与 luci-app-uugamebooster (按需提取)..."
     local tmp_dir
     tmp_dir="$(mktemp -d)"
+    local fail=0
 
     if sparse_clone "https://github.com/coolsnowwolf/luci" "$tmp_dir/luci" "applications/luci-app-uugamebooster"; then
         if [ -d "$tmp_dir/luci/applications/luci-app-uugamebooster" ]; then
@@ -310,7 +292,13 @@ sync_uugamebooster() {
             cp -rf "$tmp_dir/luci/applications/luci-app-uugamebooster/"* "$tmp_dir/luci-app-uugamebooster/"
             sed -i 's|\.\./\.\.|$(TOPDIR)/feeds/luci|g' "$tmp_dir/luci-app-uugamebooster/Makefile" 2>/dev/null || true
             deploy_dir "$tmp_dir/luci-app-uugamebooster" "$REPO_ROOT/apps/luci-app-uugamebooster"
+        else
+            record_failure "$REPO_ROOT/apps/luci-app-uugamebooster"
+            fail=1
         fi
+    else
+        record_failure "$REPO_ROOT/apps/luci-app-uugamebooster"
+        fail=1
     fi
 
     if sparse_clone "https://github.com/coolsnowwolf/packages" "$tmp_dir/packages" "net/uugamebooster"; then
@@ -318,11 +306,17 @@ sync_uugamebooster() {
             mkdir -p "$tmp_dir/uugamebooster"
             cp -rf "$tmp_dir/packages/net/uugamebooster/"* "$tmp_dir/uugamebooster/"
             deploy_dir "$tmp_dir/uugamebooster" "$REPO_ROOT/apps/uugamebooster"
+        else
+            record_failure "$REPO_ROOT/apps/uugamebooster"
+            fail=1
         fi
+    else
+        record_failure "$REPO_ROOT/apps/uugamebooster"
+        fail=1
     fi
 
     rm -rf "$tmp_dir"
-    return 0
+    return "$fail"
 }
 
 # ------------------------------------------------------------------------------
@@ -341,6 +335,7 @@ sync_ap_modem() {
             return 0
         fi
     fi
+    record_failure "$REPO_ROOT/$target"
     rm -rf "$tmp_dir"
     return 1
 }
@@ -367,11 +362,16 @@ sync_immortalwrt_luci() {
                 local makefile="$tmp_dir/upstream/$path/Makefile"
                 [ -f "$makefile" ] && sed -i 's|\.\./\.\.|$(TOPDIR)/feeds/luci|g' "$makefile" 2>/dev/null || true
                 deploy_dir "$tmp_dir/upstream/$path" "$REPO_ROOT/apps/$app_name"
+            else
+                record_failure "$REPO_ROOT/apps/$app_name"
             fi
         done
         rm -rf "$tmp_dir"
         return 0
     fi
+    for path in "${subpaths[@]}"; do
+        record_failure "$REPO_ROOT/apps/$(basename "$path")"
+    done
     rm -rf "$tmp_dir"
     return 1
 }
@@ -401,6 +401,8 @@ sync_lede_pkg() {
         rm -rf "$tmp_dir"
         return 0
     fi
+    record_failure "$REPO_ROOT/invasive/fullconenat-nft"
+    record_failure "$REPO_ROOT/apps/lede_pkg/r8168"
     rm -rf "$tmp_dir"
     return 1
 }
@@ -455,8 +457,78 @@ sync_imm_pkg() {
         rm -rf "$tmp_dir"
         return 0
     fi
+    record_failure "$REPO_ROOT/$target"
     rm -rf "$tmp_dir"
     return 1
+}
+
+# ------------------------------------------------------------------------------
+# 上游 release 选择：默认含 rc；同版本正式版优先于 rc，只有 rc 时取 rc 号最大。
+# OPENWRT_MAJORS 可指定多条大版本线，未指定时只取主版本最大的一条。
+# 不用 sort -V：它把 -rcN 排在正式版之后。
+# ------------------------------------------------------------------------------
+resolve_reference_versions() {
+    local majors="${OPENWRT_MAJORS:-}"
+    local listing
+    listing="$(curl -fsSL --retry 2 -m 20 "${OPENWRT_RELEASES_URL:-https://downloads.openwrt.org/releases/}" 2>/dev/null \
+        | grep -oE '[0-9]+\.[0-9]+\.[0-9]+(-[Rr][Cc][0-9]+)?/' | sed 's#/##' | sort -u || true)"
+    [ -n "$listing" ] || return 0
+
+    if [ "${OPENWRT_ALLOW_RC:-1}" != "1" ]; then
+        listing="$(printf '%s\n' "$listing" | grep -viE -- '-rc[0-9]+$' || true)"
+        [ -n "$listing" ] || return 0
+    fi
+
+    printf '%s\n' "$listing" | awk -v majors="$majors" '
+        function key(v,   a, b, n, rc, fin) {
+            rc = 0; fin = 1
+            n = split(v, a, "-[Rr][Cc]")
+            if (n > 1) { rc = a[2] + 0; fin = 0 }
+            split(a[1], b, ".")
+            return sprintf("%06d%06d%06d%d%06d", b[1] + 0, b[2] + 0, b[3] + 0, fin, rc)
+        }
+        BEGIN {
+            n = split(majors, want, " ")
+            for (i = 1; i <= n; i++) allow[want[i]] = 1
+            have_allow = (majors != "")
+        }
+        {
+            major = $0; sub(/\..*/, "", major)
+            if (have_allow && !(major in allow)) next
+            k = key($0)
+            if (!(major in bestkey) || k > bestkey[major]) { best[major] = $0; bestkey[major] = k }
+        }
+        END {
+            if (!have_allow && length(best) > 1) {
+                top = ""
+                for (m in best) { if (top == "" || m + 0 > top + 0) top = m }
+                print best[top]
+                exit
+            }
+            for (m in best) print best[m]
+        }'
+}
+
+# ------------------------------------------------------------------------------
+# 同名包 release 对齐：同步完成后跑一次，保证树内版本不落后于上游
+# ------------------------------------------------------------------------------
+align_colliding_releases() {
+    local script="$REPO_ROOT/core/scripts/fix_colliding_release.sh"
+    [ -f "$script" ] || return 0
+
+    local versions="${OPENWRT_VERSIONS:-}"
+    if [ -z "$versions" ]; then
+        versions="$(resolve_reference_versions | sort -V | tr '\n' ' ')"
+        versions="$(echo $versions)"
+    fi
+    if [ -z "$versions" ]; then
+        log_warn "release 对齐跳过：无法解析上游 release"
+        return 0
+    fi
+
+    log_info "release 对齐: $versions"
+    REPO_ROOT="$REPO_ROOT" OPENWRT_VERSIONS="$versions" ARCH="$ARCH" \
+        bash "$script" || log_warn "release 对齐失败，已跳过"
 }
 
 # ------------------------------------------------------------------------------
@@ -468,7 +540,6 @@ run_all_custom_sync() {
         sync_helloworld
         sync_openwrt_pkgs
         sync_openclash
-        sync_autocore_arm
         sync_mentohust_openwrt_ipk
         sync_einat_ebpf
         sync_luci_einat
@@ -486,4 +557,16 @@ run_all_custom_sync() {
     for handler in "${handlers[@]}"; do
         $handler || log_warn "$handler 执行遇到警告/错误，已保留安全旧版"
     done
+
+    align_colliding_releases
 }
+
+# 真实包目录名称别名 (支持 --only <包名> 快速定位)
+sync_luci_theme_argon()             { sync_argon_theme "$@"; }
+sync_luci_app_openclash()           { sync_openclash "$@"; }
+sync_openwrt_einat_ebpf()           { sync_einat_ebpf "$@"; }
+sync_luci_app_einat()               { sync_luci_einat "$@"; }
+sync_luci_app_unblockneteasemusic() { sync_unblockmusic "$@"; }
+sync_luci_app_taskplan()            { sync_taskplan "$@"; }
+sync_luci_app_uugamebooster()       { sync_uugamebooster "$@"; }
+sync_luci_app_ap_modem()            { sync_ap_modem "$@"; }
